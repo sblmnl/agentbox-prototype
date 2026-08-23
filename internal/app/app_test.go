@@ -8,13 +8,88 @@ import (
 	"testing"
 
 	"github.com/sblmnl/agentbox/internal/backend"
+	"github.com/sblmnl/agentbox/internal/config"
 	"github.com/sblmnl/agentbox/internal/state"
 )
+
+// testUserConfig sets every required key except the ones a test is likely to
+// be about ([image], and anything the workspace file overrides). It is applied
+// as the *user* layer, which is how a real user with a global config sees it:
+// agentbox has no defaults, so without something like this every test would
+// have to carry two dozen keys it does not care about.
+const testUserConfig = `version = 1
+
+[box]
+default_command = ["bash", "-l"]
+idle_timeout    = "30m"
+
+[workspace]
+mount    = "/workspace"
+readonly = false
+
+[network]
+mode            = "proxy"
+audit           = true
+
+[network.proxy]
+read_timeout    = "1h"
+request_timeout = "5m"
+
+[resources]
+memory     = "8g"
+cpus       = 4
+pids       = 4096
+tmpfs_size = "4g"
+nofile     = 65536
+
+[security]
+min_isolation = "container"
+mask_mode     = "auto"
+
+[security.container]
+read_only_root    = true
+no_new_privileges = true
+cap_drop          = ["ALL"]
+userns            = "auto"
+seccomp           = "default"
+
+[security.vm]
+guest_root     = "allow"
+nested_docker  = false
+memory_backing = "balloon"
+
+[masking]
+ignore_files   = [".agentignore"]
+tmpfs_size     = "1m"
+files_readonly = true
+`
 
 func testEnv(t *testing.T, wsFiles map[string]string, avail []backend.Availability) (*Options, string) {
 	t.Helper()
 	ws := t.TempDir()
+
+	// The user layer, from a config dir this test owns.
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	if err := os.MkdirAll(filepath.Join(xdg, "agentbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xdg, "agentbox", "config.toml"), []byte(testUserConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	for p, content := range wsFiles {
+		// Every box needs an image and agentbox invents none, so a workspace
+		// config that is not about the image gets one pointing at a Dockerfile
+		// written beside it.
+		if p == "agentbox.toml" && !strings.Contains(content, "[image]") {
+			content += "\n[image]\ndockerfile = \"" + DockerfileName + "\"\n"
+			if _, ok := wsFiles[DockerfileName]; !ok {
+				if err := os.WriteFile(filepath.Join(ws, DockerfileName), []byte("FROM ubuntu:26.04\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 		full := filepath.Join(ws, p)
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatal(err)
@@ -516,46 +591,52 @@ func TestLockRecordsHolder(t *testing.T) {
 	}
 }
 
-// The most likely first-run mistake: a project that allows Claude's *egress*
-// but never asked for the agent to be installed. The runtime answers "the file
-// claude was not found" attached to a container id, which says nothing about
-// either setting -- so agentbox has to.
-func TestMissingAgentHintNamesTheInstallKey(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[network]\nbundles = [\"agent:claude-code\"]\n",
-	}, containerOnly())
-	c, err := Resolve(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hint := c.missingCommandHint([]string{"claude"}, "the file claude was not found")
-	if hint == "" {
-		t.Fatal("a missing agent binary must produce a hint")
-	}
-	for _, want := range []string{"[agents]", "claude-code", "--recreate", "bundles"} {
-		if !strings.Contains(hint, want) {
-			t.Errorf("hint should mention %q:\n%s", want, hint)
+// The most likely first-run mistake: a project that allows the agent's
+// *egress* in a box whose image never installed it. The runtime answers "the
+// file claude was not found" attached to a container id, which says nothing
+// about either -- so agentbox has to, and it has to point at the image,
+// because that is the only place the answer can be.
+func TestMissingCommandHintPointsAtTheImage(t *testing.T) {
+	t.Run("project's own dockerfile", func(t *testing.T) {
+		opts, _ := testEnv(t, map[string]string{
+			"agentbox.toml":       "version = 1\n[image]\ndockerfile = \"agentbox.dockerfile\"\n",
+			"agentbox.dockerfile": "FROM ubuntu:26.04\n",
+		}, containerOnly())
+		c, err := Resolve(opts)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-}
+		hint := c.missingCommandHint([]string{"claude"}, "not found")
+		if !strings.Contains(hint, "agentbox.dockerfile") {
+			t.Errorf("hint must name the file the user edits:\n%s", hint)
+		}
+		if !strings.Contains(hint, "--rebuild") {
+			t.Errorf("editing the Dockerfile needs a rebuild; hint must say so:\n%s", hint)
+		}
+		// Allowing an agent's endpoints is not installing it, and the two are
+		// confused often enough to be worth a sentence.
+		if !strings.Contains(hint, "[network].allow") {
+			t.Errorf("hint should separate egress from installation:\n%s", hint)
+		}
+	})
 
-// When the agent *is* configured, the box's image simply predates the setting;
-// telling the user to add a key they already have would be worse than useless.
-func TestMissingAgentHintWhenAlreadyConfigured(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[agents]\ninstall = [\"claude-code\"]\n",
-	}, containerOnly())
-	c, err := Resolve(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hint := c.missingCommandHint([]string{"claude"}, "not found")
-	if !strings.Contains(hint, "--rebuild") {
-		t.Errorf("an already-configured agent should point at a rebuild:\n%s", hint)
-	}
-	if strings.Contains(hint, "[agents]\n    install") {
-		t.Errorf("should not tell the user to add a key they already set:\n%s", hint)
-	}
+	t.Run("pinned ref", func(t *testing.T) {
+		opts, _ := testEnv(t, map[string]string{
+			"agentbox.toml": "version = 1\n[image]\nref = \"ghcr.io/me/box:1\"\n",
+		}, containerOnly())
+		c, err := Resolve(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hint := c.missingCommandHint([]string{"claude"}, "not found")
+		if !strings.Contains(hint, "ghcr.io/me/box:1") {
+			t.Errorf("hint must name the image agentbox was told to use verbatim:\n%s", hint)
+		}
+		// agentbox never rebuilds a pinned ref, so it must not suggest it.
+		if strings.Contains(hint, "--rebuild") {
+			t.Errorf("a pinned ref is not agentbox's to rebuild:\n%s", hint)
+		}
+	})
 }
 
 // An unrelated failure must not be dressed up as a missing binary.
@@ -585,79 +666,9 @@ func TestMissingCommandHintNeedsEngineEvidence(t *testing.T) {
 	}
 }
 
-// Egress opened for an agent that was never installed is a half-configured
-// box, and it stays silent until the agent is actually run. The plan is where
-// the diagnosis belongs, ahead of the symptom.
-func TestAgentBundleWithoutInstallWarns(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[network]\nbundles = [\"agent:claude-code\", \"github\"]\n",
-	}, containerOnly())
-	c, err := Resolve(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := c.BuildPlan()
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := ""
-	for _, w := range plan.Warnings {
-		if strings.Contains(w, "agents") {
-			found = w
-		}
-	}
-	if found == "" {
-		t.Fatalf("expected a warning about the uninstalled agent; warnings: %v", plan.Warnings)
-	}
-	if !strings.Contains(found, "claude-code") {
-		t.Errorf("warning must name the agent: %q", found)
-	}
-}
-
-func TestAgentBundleWithInstallIsQuiet(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[agents]\ninstall = [\"claude-code\"]\n" +
-			"[network]\nbundles = [\"agent:claude-code\", \"agent:claude-code:telemetry\"]\n",
-	}, containerOnly())
-	c, err := Resolve(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := c.BuildPlan()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, w := range plan.Warnings {
-		if strings.Contains(w, "agents") {
-			t.Errorf("a correctly configured agent must not warn: %q", w)
-		}
-	}
-}
-
-// A pinned image or a user's own Dockerfile may already contain the agent.
-// Nagging about a correct configuration is how warnings get ignored.
-func TestAgentBundleWarningSuppressedForPinnedImage(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[image]\nref = \"ghcr.io/me/box:1\"\n" +
-			"[network]\nbundles = [\"agent:claude-code\"]\n",
-	}, containerOnly())
-	c, err := Resolve(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := c.BuildPlan()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, w := range plan.Warnings {
-		if strings.Contains(w, "[agents].install") {
-			t.Errorf("a pinned image may already carry the agent; must not warn: %q", w)
-		}
-	}
-}
-
-// What `init` writes must itself be a configuration that works: the scaffold
-// commits to Claude in the egress bundles, so it must install it too.
+// What `init` writes must itself be a configuration that works: it loads, it
+// plans, it warns about nothing, and the image it resolves is the Dockerfile
+// it just handed the project rather than agentbox's own baseline.
 func TestInitScaffoldIsInternallyConsistent(t *testing.T) {
 	opts, ws := testEnv(t, nil, containerOnly())
 	c, err := Resolve(opts)
@@ -667,7 +678,7 @@ func TestInitScaffoldIsInternallyConsistent(t *testing.T) {
 	if err := c.CmdInit(); err != nil {
 		t.Fatal(err)
 	}
-	// Re-resolve against the file init just wrote.
+	// Re-resolve against the files init just wrote.
 	c2, err := Resolve(opts)
 	if err != nil {
 		t.Fatalf("init wrote a config that does not load: %v", err)
@@ -676,28 +687,110 @@ func TestInitScaffoldIsInternallyConsistent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init wrote a config that does not plan: %v", err)
 	}
-	for _, w := range plan.Warnings {
-		if strings.Contains(w, "[agents].install") {
-			t.Errorf("the scaffolded config warns about itself: %q", w)
-		}
+	if len(plan.Warnings) > 0 {
+		t.Errorf("the scaffolded config warns about itself: %q", plan.Warnings)
+	}
+	if plan.Image.Source != "dockerfile" {
+		t.Errorf("init must hand the project its own image; source = %q", plan.Image.Source)
 	}
 	blob, err := os.ReadFile(filepath.Join(ws, "agentbox.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(blob), `install = ["claude-code"]`) {
-		t.Errorf("scaffold opens egress for claude-code but does not install it:\n%s", blob)
+	if !strings.Contains(string(blob), `dockerfile = "`+DockerfileName+`"`) {
+		t.Errorf("scaffolded config does not point at the scaffolded Dockerfile:\n%s", blob)
+	}
+	df, err := os.ReadFile(filepath.Join(ws, DockerfileName))
+	if err != nil {
+		t.Fatalf("init must write %s: %v", DockerfileName, err)
+	}
+	// It is a build the engine could run, not a description of one.
+	if !strings.HasPrefix(strings.TrimSpace(stripLeadingComments(string(df))), "FROM ") {
+		t.Errorf("the scaffolded Dockerfile does not start with a FROM instruction:\n%s", df)
+	}
+}
+
+// init never overwrites an image a project already has: the Dockerfile is the
+// half of a box agentbox does not own, and clobbering one is not a scaffold,
+// it is data loss. agentbox.toml still points at it.
+func TestInitKeepsAnExistingDockerfile(t *testing.T) {
+	const mine = "FROM debian:13\nRUN echo mine\n"
+	opts, ws := testEnv(t, map[string]string{DockerfileName: mine}, containerOnly())
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CmdInit(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(ws, DockerfileName))
+	if err != nil || string(got) != mine {
+		t.Fatalf("init overwrote an existing %s: %q (%v)", DockerfileName, got, err)
+	}
+	blob, _ := os.ReadFile(filepath.Join(ws, "agentbox.toml"))
+	if !strings.Contains(string(blob), `dockerfile = "`+DockerfileName+`"`) {
+		t.Errorf("config must still point at the project's existing Dockerfile:\n%s", blob)
+	}
+}
+
+// A project that predates the image being its own has an agentbox.toml and no
+// Dockerfile. init is how it gets one: the config is left exactly as it is --
+// it is the project's, and the file init would write is not what the project
+// chose -- and the key that connects the two is named rather than assumed.
+func TestInitAddsTheDockerfileToAnExistingProject(t *testing.T) {
+	const existing = "version = 1\n[network]\nmode = \"off\"\n[image]\nref = \"ghcr.io/me/box:1\"\n"
+	opts, ws := testEnv(t, map[string]string{"agentbox.toml": existing}, containerOnly())
+	stderr := captureStderr(t, opts)
+	opts.Quiet = false // the notes are the output of this command
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CmdInit(); err != nil {
+		t.Fatalf("init on a project with a config must add what is missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, DockerfileName)); err != nil {
+		t.Errorf("init wrote no %s: %v", DockerfileName, err)
+	}
+	got, err := os.ReadFile(filepath.Join(ws, "agentbox.toml"))
+	if err != nil || string(got) != existing {
+		t.Errorf("init rewrote an existing config: %q (%v)", got, err)
+	}
+	if out := stderr(); !strings.Contains(out, "dockerfile = \""+DockerfileName+"\"") {
+		t.Errorf("init must name the key that connects the config to the file it wrote:\n%s", out)
+	}
+
+	// Second run: everything init writes is present, so there is nothing to do
+	// and saying so is a usage error rather than a silent success.
+	c2, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.CmdInit(); err == nil {
+		t.Error("init must fail when there is nothing left to write")
+	}
+}
+
+func stripLeadingComments(s string) string {
+	for {
+		line, rest, _ := strings.Cut(s, "\n")
+		if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+			s = rest
+			continue
+		}
+		return s
 	}
 }
 
 // A plan's warnings describe the box you are about to enter, so they must
 // reach the user on every invocation -- not only the one that happened to
-// create the box. Adding an agent bundle to a config is the ordinary case:
-// the box already exists by then, and under the old plumbing the warning
-// about the agent never being installed was computed and then dropped.
+// create the box. Pinning [image].ref over a config that still names a
+// Dockerfile is the ordinary case: the box already exists by then, and under
+// the old plumbing the warning that the Dockerfile is ignored was computed and
+// then dropped.
 func TestPlanWarningsReachStderrOnANonCreatingInvocation(t *testing.T) {
 	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[network]\nbundles = [\"agent:claude-code\"]\n",
+		"agentbox.toml": "version = 1\n[image]\nref = \"ghcr.io/me/box:1\"\ndockerfile = \"agentbox.dockerfile\"\n",
 	}, containerOnly())
 	readErr := captureStderr(t, opts)
 	opts.DryRun = true
@@ -710,8 +803,8 @@ func TestPlanWarningsReachStderrOnANonCreatingInvocation(t *testing.T) {
 	if err := c.CmdUp(); err != ErrHandled {
 		t.Fatalf("dry run on an existing box: %v", err)
 	}
-	if got := readErr(); !strings.Contains(got, "[agents].install") {
-		t.Errorf("the uninstalled-agent warning never reached the user on an existing box; stderr:\n%s", got)
+	if got := readErr(); !strings.Contains(got, "the dockerfile is ignored") {
+		t.Errorf("the ignored-dockerfile warning never reached the user on an existing box; stderr:\n%s", got)
 	}
 }
 
@@ -775,4 +868,116 @@ func TestRunLockPhases(t *testing.T) {
 		t.Fatalf("a second command must be able to run in a box that already has one: %v", err)
 	}
 	second.Release()
+}
+
+// What `agentbox init` writes must be complete on its own. There is no
+// defaults layer to fill a gap, so a required key that gained no line in the
+// scaffold would make every fresh project fail on its first command.
+func TestScaffoldSetsEveryRequiredKey(t *testing.T) {
+	ws := t.TempDir()
+	// No user layer: the scaffolded file is the only configuration there is.
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	if err := os.WriteFile(filepath.Join(ws, "agentbox.toml"), []byte(ScaffoldConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := config.Load(config.LoadOptions{WorkspaceRoot: ws, UserConfigDir: xdg})
+	if err != nil {
+		t.Fatalf("the scaffolded config does not load: %v", err)
+	}
+	if err := res.RequireComplete(); err != nil {
+		t.Errorf("the scaffolded config is not complete:\n%v", err)
+	}
+}
+
+// The image is required too, and the scaffold supplies it by naming the
+// Dockerfile it writes alongside. A fresh project plans with no warnings and
+// builds from its own file.
+func TestScaffoldedProjectPlansCleanly(t *testing.T) {
+	opts, ws := testEnv(t, nil, containerOnly())
+	c, err := ResolveForInit(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CmdInit(); err != nil {
+		t.Fatal(err)
+	}
+	// Drop the test's user layer: only what init wrote may participate.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	c2, err := Resolve(opts)
+	if err != nil {
+		t.Fatalf("a freshly scaffolded project must resolve with no other configuration: %v", err)
+	}
+	plan, err := c2.BuildPlan()
+	if err != nil {
+		t.Fatalf("a freshly scaffolded project must plan: %v", err)
+	}
+	if len(plan.Warnings) > 0 {
+		t.Errorf("the scaffolded project warns about itself: %q", plan.Warnings)
+	}
+	if plan.Image.Source != "dockerfile" {
+		t.Errorf("image source = %q, want the project's own dockerfile", plan.Image.Source)
+	}
+	if len(plan.Policy.Allow) != 0 {
+		t.Errorf("a new project must start with no egress allowed, got %q", plan.Policy.Allow)
+	}
+	if _, err := os.Stat(filepath.Join(ws, DockerfileName)); err != nil {
+		t.Errorf("init wrote no %s: %v", DockerfileName, err)
+	}
+}
+
+// A project that never says what image its box runs is refused. agentbox does
+// not pick one, and the refusal is a configuration error naming both ways to
+// fix it.
+func TestNoImageIsRefused(t *testing.T) {
+	opts, _ := testEnv(t, map[string]string{
+		"agentbox.toml": "version = 1\n[image]\nbuild_args = {}\n", // an [image] table that names neither
+	}, containerOnly())
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.BuildPlan()
+	ee, ok := err.(*ExitError)
+	if !ok || ee.Code != ExConfig {
+		t.Fatalf("a project with no image must be a config error, got %v", err)
+	}
+	for _, want := range []string{"dockerfile", "ref"} {
+		if !strings.Contains(ee.Msg, want) {
+			t.Errorf("the refusal must name the way out (%q):\n%s", want, ee.Msg)
+		}
+	}
+}
+
+// A bridge the host is on is a path out of the box that the proxy never sees,
+// so a box built on an engine that could not isolate it says so on every
+// invocation -- not once, at creation, into a scrollback nobody keeps.
+func TestHostGatewayOnBridgeWarnsEveryInvocation(t *testing.T) {
+	opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	readErr := captureStderr(t, opts)
+	opts.Quiet = false
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedBox(t, c)
+	meta, err := c.Store.LoadBox(c.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.HostGatewayOnBridge = true
+	if err := c.Store.SaveBox(meta); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := c.BuildPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.warnDrift(meta, plan)
+	got := readErr()
+	for _, want := range []string{"host", "bypassing the egress proxy", "isolated"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the host-reachable warning must mention %q; stderr:\n%s", want, got)
+		}
+	}
 }

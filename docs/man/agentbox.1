@@ -17,7 +17,7 @@ agentbox \- run an agentic coding tool in an isolated per-project environment
 runs an agentic coding tool inside an isolated environment built for the
 current project. It resolves the workspace root, merges layered
 configuration, selects a backend satisfying the project's declared isolation
-floor, builds an image matching the declared toolchains, constructs a masked
+floor, builds the project's box image, constructs a masked
 view of the workspace that hides secrets, starts a default-deny egress
 proxy, and execs the agent with the working directory mapped to match your
 shell's.
@@ -100,11 +100,21 @@ annotates each key with the layer that set it.
 .TP
 .B init
 Scaffold
-.B agentbox.toml
+.BR agentbox.toml ,
+.B agentbox.dockerfile
 and
 .B .agentignore
-in the workspace root. This is the only command that writes to the
-workspace, and only on explicit invocation.
+in the workspace root. The Dockerfile is the baseline agentbox builds for a
+project that has none, written out with its reasons for the project to edit:
+agentbox installs no toolchain and no agent, so what a box contains is stated
+there. An existing file of any of the three names is left alone; when only
+.B agentbox.toml
+exists, init writes the other two and names the key that connects them.
+.B init
+is also the only command that runs without a configuration at all \(em it loads
+none, so the project whose config is missing or no longer valid is exactly the
+one it still works for. This is the only command that writes to the workspace,
+and only on explicit invocation.
 .TP
 .B version
 Print the agentbox version and each backend's availability.
@@ -126,9 +136,6 @@ Use
 as the workspace configuration layer, replacing any
 .B agentbox.toml
 found.
-.TP
-.B \-\-no\-config
-Use built-in defaults and flags only; skip the user and workspace layers.
 .TP
 .BI \-b " NAME" "\fR, \fP" \-\-backend " NAME"
 Select a backend
@@ -246,6 +253,13 @@ Invalid configuration, including unknown keys and backend-scope violations.
 Workspace configuration layer.
 .B .agentbox.toml
 is accepted as an alternative; having both is an error.
+.TP
+.B ./agentbox.dockerfile
+The project's box image, built as-is when
+.B [image].dockerfile
+names it.
+.B agentbox init
+writes the baseline here.
 .TP
 .B ./.agentignore
 Mask patterns, gitignore syntax.

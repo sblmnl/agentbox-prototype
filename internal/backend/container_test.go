@@ -1,6 +1,8 @@
 package backend
 
 import (
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -124,4 +126,66 @@ func contains(hay []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+// The box bridge is created without the host's own address on it where the
+// engine can do that, and the caller is told when it could not.
+//
+// `--internal` alone is not enough: it removes the route off the bridge, but
+// the host still sits on the same segment, so every service bound to 0.0.0.0
+// answers from inside a box whose only egress is supposed to be the proxy.
+func TestCreateNetworkPrefersAnIsolatedBridge(t *testing.T) {
+	var calls [][]string
+	run := func(args ...string) error {
+		calls = append(calls, args)
+		return nil
+	}
+	isolated, err := createIsolatedBridge(run, []string{"network", "create", "--internal"}, "box-int", true)
+	if err != nil || !isolated {
+		t.Fatalf("isolated = %v, err = %v", isolated, err)
+	}
+	if len(calls) != 1 || !slices.Contains(calls[0], isolatedGatewayOpt) {
+		t.Fatalf("the first attempt must ask for an isolated gateway: %v", calls)
+	}
+}
+
+// Engines that do not know the option (Docker < 28, Podman) must still work --
+// but the caller has to learn that the property was not delivered, because a
+// box claiming default-deny egress with the host reachable behind the proxy's
+// back is exactly the silent weakening the project forbids.
+func TestCreateNetworkFallsBackAndReportsIt(t *testing.T) {
+	var calls [][]string
+	run := func(args ...string) error {
+		calls = append(calls, args)
+		if slices.Contains(args, isolatedGatewayOpt) {
+			return errors.New("unknown option: com.docker.network.bridge.gateway_mode_ipv4")
+		}
+		return nil
+	}
+	isolated, err := createIsolatedBridge(run, []string{"network", "create", "--internal"}, "box-int", true)
+	if err != nil {
+		t.Fatalf("the fallback must still create the network: %v", err)
+	}
+	if isolated {
+		t.Error("the fallback must report that the host is on the bridge")
+	}
+	if len(calls) != 2 || slices.Contains(calls[1], isolatedGatewayOpt) {
+		t.Fatalf("the second attempt must drop the option: %v", calls)
+	}
+}
+
+// Open mode is the one case where the box is meant to have an ordinary route,
+// so there is nothing to isolate and nothing to warn about.
+func TestOpenModeSkipsTheIsolatedGateway(t *testing.T) {
+	var calls [][]string
+	run := func(args ...string) error {
+		calls = append(calls, args)
+		return nil
+	}
+	if _, err := createIsolatedBridge(run, []string{"network", "create"}, "box-int", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || slices.Contains(calls[0], isolatedGatewayOpt) {
+		t.Fatalf("open mode must not ask for an isolated bridge: %v", calls)
+	}
 }

@@ -92,8 +92,6 @@ func run(args []string) (int, error) {
 			if v, err = take(); err == nil {
 				opts.ConfigFile = v
 			}
-		case "--no-config":
-			opts.NoConfig = true
 		case "-b", "--backend":
 			if v, err = take(); err == nil {
 				opts.Backend = v
@@ -273,6 +271,20 @@ func dispatch(opts *app.Options, cmd string, args []string) (int, error) {
 		return 0, nil
 	}
 
+	// `init` writes a configuration, so it is dispatched before one is loaded:
+	// requiring a config to produce a config is a loop, and the project most
+	// in need of `init` is the one whose config no longer loads at all.
+	if cmd == "init" {
+		c, err := app.ResolveForInit(opts)
+		if err != nil {
+			return 0, err
+		}
+		if err := c.CmdInit(); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+
 	c, err := app.Resolve(opts)
 	if err != nil {
 		return 0, err
@@ -299,8 +311,6 @@ func dispatch(opts *app.Options, cmd string, args []string) (int, error) {
 		cmdErr = c.CmdBuild(boolFlag("--no-cache"))
 	case "config":
 		cmdErr = c.CmdConfig(boolFlag("--origin"))
-	case "init":
-		cmdErr = c.CmdInit()
 	case "rm":
 		cmdErr = c.CmdRm(boolFlag("--keep-image"))
 	case "version":
@@ -340,14 +350,13 @@ Commands not in the reserved set run inside the box. Reserved:
   logs            box logs (--proxy for the egress proxy, --denied for refusals)
   build           build or rebuild the image (--no-cache)
   config          the effective merged configuration (--origin to attribute it)
-  init            scaffold agentbox.toml and .agentignore
+  init            scaffold agentbox.toml, agentbox.dockerfile and .agentignore
   version         agentbox and backend versions
 
 Key flags:
   -C DIR          resolve the workspace as if from DIR
   -w DIR          override workspace-root detection
   -c FILE         use FILE as the workspace config layer
-  --no-config     built-in defaults only
   -b NAME         select a backend (never below the isolation floor)
   --min-isolation T  raise the floor for this invocation
   --force-isolation T  lower it; recorded, and warned on every invocation

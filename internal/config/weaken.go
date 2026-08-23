@@ -35,7 +35,6 @@ var strictness = map[string][]any{
 	// a static view does not. "auto" lands between them by construction.
 	"security.mask_mode": {"view", "auto", "filter"},
 
-	"security.strip_setuid":                {false, true},
 	"workspace.readonly":                   {false, true},
 	"security.container.read_only_root":    {false, true},
 	"security.container.no_new_privileges": {false, true},
@@ -66,9 +65,10 @@ func (m *Merged) WeakenedByWorkspace() []string {
 		hist := m.History[key]
 
 		// The strictest value any layer below the workspace asked for, and
-		// who asked for it. Built-in defaults count: a default that is
-		// stricter than what the repo requests is still a reduction the user
-		// never chose.
+		// who asked for it -- in practice the user's own config, since there
+		// are no compiled-in defaults to compare against. A key only the
+		// repository set is not a reduction of anything: there was no prior
+		// value to lower.
 		bestRank, bestLayer, bestValue := -1, "", any(nil)
 		wsRank, wsValue, wsLayer := -1, any(nil), ""
 		for _, c := range hist {
@@ -131,9 +131,6 @@ func isLayer(origin, layer string) bool {
 func describeLayer(origin string) string {
 	if i := strings.IndexByte(origin, ':'); i >= 0 {
 		return origin[i+1:]
-	}
-	if origin == LayerBuiltin {
-		return "the built-in default"
 	}
 	return origin
 }

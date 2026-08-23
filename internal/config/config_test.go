@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,16 +26,127 @@ func load(t *testing.T, opts LoadOptions) (*Result, error) {
 	return Load(opts)
 }
 
-func TestBuiltinDefaultsParse(t *testing.T) {
+// There is no defaults layer. With no configuration file anywhere, agentbox
+// holds no opinion about the box: every required key is reported missing, and
+// nothing has quietly acquired a value along the way.
+func TestNoDefaultsLayer(t *testing.T) {
 	res, err := load(t, LoadOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := res.Config
-	if c.Network.Mode != "proxy" || c.Security.MinIsolation != "container" ||
-		c.Security.MaskMode != "auto" || c.Workspace.Mount != "/workspace" {
-		t.Errorf("unexpected defaults: %+v", c)
+	if c.Network.Mode != "" || c.Security.MinIsolation != "" ||
+		c.Security.MaskMode != "" || c.Workspace.Mount != "" ||
+		c.Resources.Memory != "" || c.Resources.CPUs != 0 {
+		t.Errorf("a value appeared with no configuration to set it: %+v", c)
 	}
+	if len(res.Layers) != 0 {
+		t.Errorf("no file exists, so no layer may have been applied: %v", res.Layers)
+	}
+
+	err = res.RequireComplete()
+	if err == nil {
+		t.Fatal("an empty configuration must be reported incomplete")
+	}
+	me, ok := err.(*MissingError)
+	if !ok {
+		t.Fatalf("want *MissingError, got %T", err)
+	}
+	if len(me.Keys) != len(RequiredKeys()) {
+		t.Errorf("reported %d missing keys, want all %d: the report is one message, not one per invocation",
+			len(me.Keys), len(RequiredKeys()))
+	}
+	// The message has to be actionable: the keys by name, and the way out.
+	for _, want := range []string{"resources.memory", "security.min_isolation", "agentbox init"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("incomplete-config error does not mention %q:\n%s", want, err)
+		}
+	}
+}
+
+// A flag is as explicit as a file -- the person at the prompt typed it -- so it
+// satisfies a required key for that invocation.
+func TestFlagsSatisfyRequiredKeys(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, filepath.Join(ws, "agentbox.toml"), completeConfig("network.mode"))
+	res, err := load(t, LoadOptions{WorkspaceRoot: ws})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := res.RequireComplete(); err == nil {
+		t.Fatal("network.mode was omitted; it must be reported missing")
+	}
+	if err := res.ApplyFlags(map[string]any{"network": map[string]any{"mode": "off"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := res.RequireComplete(); err != nil {
+		t.Errorf("--network supplied the key; it must satisfy the requirement: %v", err)
+	}
+}
+
+// completeConfig renders a config setting every required key, minus any the
+// caller names. It exists so a test about one key does not have to carry the
+// other two dozen.
+func completeConfig(omit ...string) string {
+	skip := map[string]bool{}
+	for _, k := range omit {
+		skip[k] = true
+	}
+	values := map[string]string{
+		"version":                              "1",
+		"box.default_command":                  `["bash", "-l"]`,
+		"box.idle_timeout":                     `"30m"`,
+		"workspace.mount":                      `"/workspace"`,
+		"workspace.readonly":                   "false",
+		"network.mode":                         `"proxy"`,
+		"network.audit":                        "true",
+		"network.proxy.read_timeout":           `"1h"`,
+		"network.proxy.request_timeout":        `"5m"`,
+		"resources.memory":                     `"8g"`,
+		"resources.cpus":                       "4",
+		"resources.pids":                       "4096",
+		"resources.tmpfs_size":                 `"4g"`,
+		"resources.nofile":                     "65536",
+		"security.min_isolation":               `"container"`,
+		"security.mask_mode":                   `"auto"`,
+		"security.container.read_only_root":    "true",
+		"security.container.no_new_privileges": "true",
+		"security.container.cap_drop":          `["ALL"]`,
+		"security.container.userns":            `"auto"`,
+		"security.container.seccomp":           `"default"`,
+		"security.vm.guest_root":               `"allow"`,
+		"security.vm.nested_docker":            "false",
+		"security.vm.memory_backing":           `"balloon"`,
+		"masking.ignore_files":                 `[".agentignore"]`,
+		"masking.tmpfs_size":                   `"1m"`,
+		"masking.files_readonly":               "true",
+	}
+	var b strings.Builder
+	tables := map[string][]string{}
+	order := []string{""} // top-level keys first: a bare key after a [table] belongs to it
+	for _, k := range RequiredKeys() {
+		if skip[k] {
+			continue
+		}
+		table, leaf := "", k
+		if i := strings.LastIndex(k, "."); i > 0 {
+			table, leaf = k[:i], k[i+1:]
+		}
+		if _, seen := tables[table]; !seen && table != "" {
+			order = append(order, table)
+		}
+		tables[table] = append(tables[table], leaf+" = "+values[k])
+	}
+	for _, table := range order {
+		if table != "" {
+			fmt.Fprintf(&b, "[%s]\n", table)
+		}
+		for _, line := range tables[table] {
+			b.WriteString(line + "\n")
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 func TestDockerfileRelativeToUserConfigDir(t *testing.T) {
@@ -120,6 +232,10 @@ func TestRemovedKeysAreHardErrors(t *testing.T) {
 		"[security.vm]\nhypervisor = \"libkrun\"",
 		"[security.container]\nguest_root = \"deny\"",
 		"[profiles.x.network]\nmode = \"off\"",
+		"[toolchains]\nnode = \"24\"",
+		"[agents]\ninstall = [\"claude-code\"]",
+		"[agents]\nchannel = \"latest\"",
+		"[security]\nstrip_setuid = false",
 	} {
 		ws := t.TempDir()
 		writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n"+body+"\n")
@@ -129,31 +245,57 @@ func TestRemovedKeysAreHardErrors(t *testing.T) {
 	}
 }
 
+// The keys that moved into the project's own image are the ones people will
+// still have in a committed config, and "unknown key" reads as a typo there:
+// the fix is not a spelling correction, it is a line in a Dockerfile. Each of
+// them has to say so.
+func TestImageOwnershipKeysExplainTheMigration(t *testing.T) {
+	for _, c := range []struct{ body, key string }{
+		{"[toolchains]\nnode = \"24\"", "toolchains"},
+		{"[agents]\ninstall = [\"claude-code\"]", "agents"},
+		{"[security]\nstrip_setuid = true", "security.strip_setuid"},
+	} {
+		ws := t.TempDir()
+		writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n"+c.body+"\n")
+		_, err := load(t, LoadOptions{WorkspaceRoot: ws})
+		if err == nil {
+			t.Fatalf("%s was accepted", c.key)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, c.key) {
+			t.Errorf("error for %s does not name the key: %s", c.key, msg)
+		}
+		if !strings.Contains(msg, "agentbox.dockerfile") && !strings.Contains(msg, "[image]") {
+			t.Errorf("error for %s does not say where the behavior went: %s", c.key, msg)
+		}
+	}
+}
+
 func TestArrayMergeSemantics(t *testing.T) {
 	user := t.TempDir()
 	writeFile(t, filepath.Join(user, "config.toml"),
-		"[network]\nbundles = [\"github\", \"npm\"]\n")
+		"[network]\nallow = [\"github.com\", \"registry.npmjs.org\"]\n")
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[network]\nbundles = [\"pypi\", \"!npm\"]\n")
+		"version = 1\n[network]\nallow = [\"pypi.org\", \"!registry.npmjs.org\"]\n")
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := strings.Join(res.Config.Network.Bundles, ",")
-	if got != "github,pypi" {
-		t.Errorf("append+remove: got %q want %q", got, "github,pypi")
+	got := strings.Join(res.Config.Network.Allow, ",")
+	if got != "github.com,pypi.org" {
+		t.Errorf("append+remove: got %q want %q", got, "github.com,pypi.org")
 	}
 
 	ws2 := t.TempDir()
 	writeFile(t, filepath.Join(ws2, "agentbox.toml"),
-		"version = 1\n[network]\nbundles = [\"!reset\", \"crates\"]\n")
+		"version = 1\n[network]\nallow = [\"!reset\", \"crates.io\"]\n")
 	res2, err := load(t, LoadOptions{WorkspaceRoot: ws2, UserConfigDir: user})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(res2.Config.Network.Bundles, ","); got != "crates" {
-		t.Errorf("!reset: got %q want %q", got, "crates")
+	if got := strings.Join(res2.Config.Network.Allow, ","); got != "crates.io" {
+		t.Errorf("!reset: got %q want %q", got, "crates.io")
 	}
 }
 
@@ -218,10 +360,10 @@ func TestWorkspaceWeakeningWarnsPerKey(t *testing.T) {
 			wantValues: []string{`"filter"`, `"view"`},
 		},
 		{
-			name:       "setuid stripping disabled",
-			userTOML:   "[security]\nstrip_setuid = true\n",
-			wsTOML:     "version = 1\n[security]\nstrip_setuid = false\n",
-			wantKey:    "security.strip_setuid",
+			name:       "workspace made read-write",
+			userTOML:   "[workspace]\nreadonly = true\n",
+			wsTOML:     "version = 1\n[workspace]\nreadonly = false\n",
+			wantKey:    "workspace.readonly",
 			wantValues: []string{"true", "false"},
 		},
 		{
@@ -325,32 +467,37 @@ func TestFlagLooseningIsNotWarnedAbout(t *testing.T) {
 	}
 }
 
-// A workspace weakening relative to the *built-in* default counts too: the
-// user never chose the weaker value just because they never wrote a config.
-func TestWorkspaceWeakeningAgainstBuiltinDefault(t *testing.T) {
+// With no defaults layer, a workspace value the user never had an opinion
+// about is not a *reduction* of anything -- there is nothing below it to
+// compare against, so the weakening machinery correctly stays quiet.
+//
+// What replaces it for the two settings whose consequences are least visible
+// is disclosure: they are named on every invocation whichever layer set them.
+// A repository can still hand its contributors an open network or a nested
+// engine; it cannot hand them one quietly.
+func TestDangerousSettingsAreDisclosedWhicheverLayerSetThem(t *testing.T) {
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n[network]\nmode = \"open\"\n")
+	writeFile(t, filepath.Join(ws, "agentbox.toml"),
+		"version = 1\n[security]\nmin_isolation = \"vm\"\n[security.vm]\nnested_docker = true\n"+
+			"[security.container]\ncap_add = [\"NET_RAW\"]\n")
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws})
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := false
-	for _, w := range res.Warnings {
-		if strings.Contains(w, "network.mode") {
-			found = true
+	for _, want := range []string{"security.vm.nested_docker", "cap_add"} {
+		found := false
+		for _, w := range res.Warnings {
+			if strings.Contains(w, want) {
+				found = true
+			}
 		}
-	}
-	if !found {
-		t.Errorf("a workspace opening egress against the proxy default must warn; warnings: %v", res.Warnings)
+		if !found {
+			t.Errorf("%s must be disclosed on every invocation; warnings: %v", want, res.Warnings)
+		}
 	}
 }
 
-// nested_docker is the one weakening a repository can hand its contributors
-// without them ever writing a config of their own: it defaults to false, and
-// turning it on creates the box with every capability. agentbox's own repository does
-// exactly this for the dev rig, which is why the silent version of it would be
-// easy to stop noticing.
-func TestNestedDockerWeakeningAgainstBuiltinDefault(t *testing.T) {
+func TestNestedDockerAlwaysWarns(t *testing.T) {
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
 		"version = 1\n[security]\nmin_isolation = \"vm\"\n[security.vm]\nnested_docker = true\n")

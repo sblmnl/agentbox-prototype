@@ -67,6 +67,12 @@ type BoxSpec struct {
 	NestedDocker  bool
 	MemoryBacking string
 
+	// HostGatewayOnBridge is set by CreateNetwork when the engine could not
+	// create the box bridge without putting the host's own address on it. The
+	// caller records it in box metadata and warns on every invocation: it is a
+	// reachable host, from inside a box whose egress is otherwise proxy-only.
+	HostGatewayOnBridge bool
+
 	// StateDir is this box's state directory: the vm backend's
 	// proxy audit log lands under it.
 	StateDir string

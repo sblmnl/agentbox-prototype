@@ -4,8 +4,13 @@ Copy-paste starting points. Every key here is documented in
 [configuration.md](configuration.md) / `agentbox.toml(5)`; this file is
 about *shapes* of real projects, not the schema.
 
-All of them assume `version = 1` and that the file is `agentbox.toml` in the
-workspace root. Check what any of them actually resolves to with:
+**These are fragments, not whole files.** agentbox has no defaults, so a
+complete `agentbox.toml` sets every required key — `agentbox init` writes one.
+Each example below shows only the keys that stack changes; merge them into what
+init wrote. A config missing a required key exits 78 and names every key that
+is missing.
+
+Check what any of them actually resolves to with:
 
 ```console
 $ agentbox config --origin      # every key, and the layer that set it
@@ -29,46 +34,84 @@ $ agentbox --dry-run --json     # the full plan: masks, egress, backend, image
 
 ## Minimal starter
 
-What `agentbox init` scaffolds: Claude Code installed, default-deny egress
-with just its own endpoints and GitHub.
+What `agentbox init` scaffolds: a Dockerfile the project owns, and
+default-deny egress with the agent's own endpoints and GitHub.
 
 ```toml
 version = 1
 
-[agents]
-install = ["claude-code"]
-channel = "stable"
+[image]
+dockerfile = "agentbox.dockerfile"
 
 [network]
 mode    = "proxy"
-bundles = ["agent:claude-code", "github"]
-allow   = []
+allow = ["api.anthropic.com", "github.com"]
 
 [security]
 min_isolation = "container"
 ```
 
-`[agents].install` and the `agent:*` entry in `[network].bundles` are a pair:
-the first puts the binary in the image, the second lets it reach its own
-endpoints. Keeping one without the other gives you a box that either cannot
-run the agent or cannot let it talk, so agentbox warns when they disagree —
-unless you pin `[image].ref` or supply your own Dockerfile, where the agent
-may perfectly well already be present.
+The scaffolded `agentbox.dockerfile` is the baseline agentbox would have built
+anyway — a shell, `git`, and an `agent` user — with the reasons written in. It
+installs no agent, because agentbox does not know which one you use. Add it:
 
-Not using Claude Code? Delete both lines together.
+```dockerfile
+# in agentbox.dockerfile, before the setuid strip
+RUN set -eu; \
+    install -d -m 0755 /etc/apt/keyrings; \
+    curl -fsSL https://downloads.claude.ai/keys/claude-code.asc \
+      -o /etc/apt/keyrings/claude-code.asc; \
+    fpr=$(gpg --show-keys --with-colons /etc/apt/keyrings/claude-code.asc | awk -F: '/^fpr/{print $10; exit}'); \
+    [ "$fpr" = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ] || exit 1; \
+    echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main" \
+      > /etc/apt/sources.list.d/claude-code.list; \
+    apt-get update && apt-get install -y --no-install-recommends claude-code \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+That needs `gnupg`, which the baseline package list does not carry — add it to
+the `apt-get install` line above it. Then `agentbox --recreate --rebuild`.
+
+`[network].allow` is the other half: it names the endpoints the agent may
+reach, and installs nothing. agentbox ships no curated lists — start with the
+allowlist empty, run the agent once, and read `agentbox logs --denied`, which
+names every host that was refused. Using a different agent? Install that one
+and allow its endpoints; nothing in agentbox is specific to either.
 
 ## Node / TypeScript web app
+
+```dockerfile
+# agentbox.dockerfile
+RUN set -eu; \
+    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o /tmp/ns.key; \
+    fpr=$(gpg --show-keys --with-colons /tmp/ns.key | awk -F: '/^fpr/{print $10; exit}'); \
+    [ "$fpr" = 6F71F525282841EEDAF851B42F59B5F99B1BE0B4 ] || exit 1; \
+    gpg --dearmor < /tmp/ns.key > /usr/share/keyrings/nodesource.gpg; \
+    echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" \
+      > /etc/apt/sources.list.d/nodesource.list; \
+    apt-get update && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+ENV NPM_CONFIG_PREFIX=/opt/npm-global PATH=/opt/npm-global/bin:$PATH
+```
+
+`NPM_CONFIG_PREFIX` under `/opt`, not `/home/agent`: the home directory is a
+persistent volume that shadows the image, so a global install into it
+disappears the first time the box starts.
 
 ```toml
 version = 1
 
-[toolchains]
-node = "24"
+[image]
+dockerfile = "agentbox.dockerfile"
 
 [network]
 mode    = "proxy"
-bundles = ["agent:claude-code", "github", "npm"]
-allow   = ["registry.company.example"]
+allow = [
+    "api.anthropic.com",
+    "github.com",
+    "registry.npmjs.org",
+    "registry.company.example",
+]
 
 [resources]
 memory = "8g"
@@ -87,18 +130,33 @@ either way.
 
 ## Python data project
 
+```dockerfile
+# agentbox.dockerfile — uv owns the interpreter; no distro python beside it,
+# so a broken install is a missing command rather than a silent downgrade to
+# whatever version the distro ships.
+RUN set -eu; \
+    curl -fsSL https://astral.sh/uv/install.sh -o /tmp/uv.sh; \
+    env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh /tmp/uv.sh; \
+    env UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_PYTHON_BIN_DIR=/usr/local/bin \
+      uv python install --default 3.13; \
+    chmod -R a+rX /opt/uv; \
+    python3 --version | grep -q '^Python 3\.13\.'
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_CACHE_DIR=/opt/uv/cache
+```
+
+The last line of the `RUN` asserts the interpreter that answers `python3` is
+the one you asked for. Without it a dependency dragging in the distro python
+is a silent version change.
+
 ```toml
 version = 1
 
-[toolchains]
-python = "3.13"
-
 [image]
-packages = ["build-essential", "libpq-dev"]
+dockerfile = "agentbox.dockerfile"
 
 [network]
 mode    = "proxy"
-bundles = ["agent:claude-code", "github", "pypi"]
+allow   = ["api.anthropic.com", "github.com", "pypi.org", "files.pythonhosted.org"]
 
 [resources]
 memory = "16g"          # notebooks and dataframes are hungry
@@ -107,35 +165,56 @@ cpus   = 8
 
 ## Go service
 
+```dockerfile
+# agentbox.dockerfile — keep the version in step with go.mod's `go` directive
+RUN set -eu; \
+    v=1.26.5; arch=$(dpkg --print-architecture); \
+    curl -fsSL "https://dl.google.com/go/go${v}.linux-${arch}.tar.gz" -o /tmp/go.tgz; \
+    curl -fsSL "https://dl.google.com/go/go${v}.linux-${arch}.tar.gz.sha256" -o /tmp/go.sha; \
+    echo "$(cat /tmp/go.sha)  /tmp/go.tgz" | sha256sum -c -; \
+    tar -C /usr/local -xzf /tmp/go.tgz && rm /tmp/go.tgz
+ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local
+```
+
 ```toml
 version = 1
 
-[toolchains]
-go = "1.26.5"           # keep in step with the `go` directive in go.mod
+[image]
+dockerfile = "agentbox.dockerfile"
 
 [network]
 mode    = "proxy"
-bundles = ["agent:claude-code", "github", "go"]
+allow   = ["api.anthropic.com", "github.com", "proxy.golang.org", "sum.golang.org"]
 
 [security]
 min_isolation = "container"
 ```
 
-`GOTOOLCHAIN=local` is set in the generated image, so a `go` directive newer
-than the installed toolchain fails loudly instead of silently downloading a
+`GOTOOLCHAIN=local` is worth setting: a `go` directive newer than the
+installed toolchain then fails loudly instead of silently downloading a
 different compiler through the proxy.
 
 ## .NET project
 
+```dockerfile
+# agentbox.dockerfile — the distro archive, not packages.microsoft.com, which
+# ships no SDK for Ubuntu >= 22.04 and would add a trust anchor for nothing.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends dotnet-sdk-10.0 \
+    && rm -rf /var/lib/apt/lists/*
+ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 \
+    NUGET_PACKAGES=/opt/nuget/packages
+```
+
 ```toml
 version = 1
 
-[toolchains]
-dotnet = "10"
+[image]
+dockerfile = "agentbox.dockerfile"
 
 [network]
 mode    = "proxy"
-bundles = ["agent:claude-code", "github", "nuget"]
+allow   = ["api.anthropic.com", "github.com", "api.nuget.org"]
 ```
 
 ## Air-gapped / offline
@@ -169,7 +248,6 @@ version = 1
 [security]
 min_isolation = "vm"
 mask_mode     = "filter"   # lookup-time filtering; hides files created later
-strip_setuid  = true
 
 [security.vm]
 guest_root     = "deny"
@@ -181,7 +259,7 @@ readonly = false           # set true for review-only boxes
 
 [network]
 mode    = "proxy"
-bundles = ["agent:claude-code", "github"]
+allow   = ["api.anthropic.com", "github.com"]
 audit   = true
 ```
 
@@ -197,15 +275,12 @@ and names the reason.
 version = 1
 
 [image]
-base = "registry.internal.example/base/ubuntu:26.04"
-
-[toolchains]
-node = "24"
+dockerfile = "agentbox.dockerfile"   # its FROM names the internal mirror
 
 [network]
 mode    = "proxy"
-bundles = ["agent:claude-code", "github"]
 allow   = [
+    "api.anthropic.com",
     "registry.internal.example",
     "artifacts.internal.example",
 ]
@@ -226,8 +301,8 @@ names = ["NPM_TOKEN"]
 
 Three mutually exclusive strategies, highest precedence first.
 
-**A prebuilt image, used verbatim.** Declared toolchains are ignored — the
-image must provide them — and agentbox warns if you set both.
+**A prebuilt image, used verbatim.** agentbox builds nothing and reclaims
+nothing: `agentbox rm` never deletes an image you pinned.
 
 ```toml
 version = 1
@@ -236,39 +311,41 @@ version = 1
 ref = "ghcr.io/me/agentbox-base:2026-06"
 ```
 
-**A Dockerfile you own, built as-is.** A relative path resolves against the
-directory of the config file that set it. The build context contains only
-the Dockerfile, so it must be self-contained: install with `RUN`, not `COPY`
-from the host.
+Use this for an image whose build needs a real context — anything with a
+`COPY` — since agentbox builds a Dockerfile with only itself as the context.
+Build it in CI, push it, and pin the tag.
+
+**A Dockerfile you own, built as-is** — what `agentbox init` sets up. A
+relative path resolves against the directory of the config file that set it,
+so a shared baseline beside your user config works from every project. The
+tag is a digest of the file's contents: edit it and the next invocation
+rebuilds.
 
 ```toml
 version = 1
 
 [image]
-dockerfile = "docker/agentbox.Dockerfile"
+dockerfile = "docker/agentbox.dockerfile"
 
 [image.build_args]
 VARIANT = "full"
 ```
 
-The image must provide a user matching your uid/gid; agentbox passes
-`AGENTBOX_UID` and `AGENTBOX_GID` as build args for exactly this.
+The image must provide a user named `agent` matching your uid/gid; agentbox
+passes `AGENTBOX_UID` and `AGENTBOX_GID` as build args for exactly this, and
+`AGENTBOX_GUEST_ROOT=allow` when the vm tier grants guest root.
 
-**The generated Dockerfile** (the default) — declare features and let
-agentbox build. The tag is a digest of the declared features, so identical
-configuration across projects reuses one image and any feature change
-produces a new tag.
+**Neither** is an error. agentbox does not choose an image for a project that
+did not name one:
 
-```toml
-version = 1
-
-[image]
-base     = "ubuntu:26.04"
-packages = ["graphviz", "postgresql-client"]
-
-[toolchains]
-node   = "24"
-python = "3.13"
+```console
+$ agentbox up
+agentbox: [image]: this project does not say what image its box runs.
+  agentbox does not choose one: an image nobody wrote down is a box nobody reviewed.
+  Set exactly one of:
+    [image] dockerfile = "agentbox.dockerfile"   # a file you own, built as-is
+    [image] ref        = "ghcr.io/you/box:tag"   # an image you built elsewhere
+  `agentbox init` writes an agentbox.dockerfile to start from.
 ```
 
 ## Parallel boxes
@@ -303,7 +380,7 @@ direction.
 min_isolation = "vm"        # my machine has KVM; hold the line by default
 
 [network]
-bundles = ["agent:claude-code"]   # every project gets the agent's endpoints
+allow = ["api.anthropic.com"]   # every project may reach the agent's API
 
 [resources]
 memory = "16g"

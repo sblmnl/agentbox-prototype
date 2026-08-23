@@ -1,6 +1,13 @@
 // Package netpol implements the tier-independent network policy language:
-// modes, bundles, allowlist evaluation, and proxy configuration
-// generation.
+// modes, allowlist evaluation, and proxy configuration generation.
+//
+// There is no bundle registry and no curated domain set. agentbox does not
+// know, and will not guess, which endpoints a third-party tool needs: a
+// shipped list is a list someone has to keep current, it grants egress the
+// project never wrote down, and the entries that age worst are the wildcards
+// (one release shipped ".blob.core.windows.net" -- every Azure storage
+// account in existence -- inside a bundle named "nuget"). Every domain a box
+// may reach is written in that project's own [network].allow.
 package netpol
 
 import (
@@ -17,115 +24,20 @@ const (
 	ModeOpen  = "open"  // ordinary network access; warns every invocation
 )
 
-// Bundles are tool-maintained named sets, versioned with the release.
-// Optional telemetry endpoints live in separate "*:telemetry"
-// bundles so the default is silence rather than blocked-request noise.
-var Bundles = map[string][]string{
-	"agent:claude-code": {
-		"api.anthropic.com",
-		"claude.ai",
-		"platform.claude.com",
-		"statsig.anthropic.com",
-		"console.anthropic.com",
-	},
-	"agent:claude-code:telemetry": {
-		"o1158394.ingest.sentry.io",
-	},
-	"github": {
-		"github.com",
-		"api.github.com",
-		"codeload.github.com",
-		"raw.githubusercontent.com",
-		"objects.githubusercontent.com",
-		"release-assets.githubusercontent.com",
-		"ghcr.io",
-		".pkg.github.com",
-	},
-	"gitlab": {
-		"gitlab.com",
-		"registry.gitlab.com",
-	},
-	"npm": {
-		"registry.npmjs.org",
-	},
-	"pypi": {
-		"pypi.org",
-		"files.pythonhosted.org",
-	},
-	"nuget": {
-		"api.nuget.org",
-		"www.nuget.org",
-		"nuget.org",
-		".blob.core.windows.net",
-	},
-	"crates": {
-		"crates.io",
-		"static.crates.io",
-		"index.crates.io",
-	},
-	"go": {
-		"proxy.golang.org",
-		"sum.golang.org",
-		"index.golang.org",
-	},
-	"rubygems": {
-		"rubygems.org",
-		"index.rubygems.org",
-	},
-	"docker-hub": {
-		"registry-1.docker.io",
-		"auth.docker.io",
-		"production.cloudflare.docker.com",
-		"hub.docker.com",
-	},
-	"ubuntu": {
-		"archive.ubuntu.com",
-		"security.ubuntu.com",
-		"ports.ubuntu.com",
-		"esm.ubuntu.com",
-	},
-	"debian": {
-		"deb.debian.org",
-		"security.debian.org",
-	},
-}
-
-// BundleNames returns the sorted bundle registry, for `bundles --list` and
-// shell completion.
-func BundleNames() []string {
-	names := make([]string, 0, len(Bundles))
-	for n := range Bundles {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return names
-}
-
-// TelemetryDisableVars maps an agent bundle to the environment that mutes
-// its telemetry when the ":telemetry" bundle is not included.
-var TelemetryDisableVars = map[string]map[string]string{
-	"agent:claude-code": {
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-		"DISABLE_TELEMETRY":                        "1",
-		"DISABLE_ERROR_REPORTING":                  "1",
-	},
-}
-
 // Policy is the evaluated egress policy for one box. The JSON tags matter:
 // `--dry-run --json` is how the egress policy is inspected, so its shape is
 // part of the documented contract.
 type Policy struct {
 	Mode  string   `json:"mode"`
-	Allow []string `json:"allow"` // resolved effective allow set (bundles ∪ allow, sorted)
+	Allow []string `json:"allow"` // effective allow set, normalized and sorted
 	Deny  []string `json:"deny"`  // deny entries; evaluated first, always win
 	Audit bool     `json:"audit"`
 }
 
-// Resolve expands bundles and validates entries. Effective set = union of
-// resolved bundles and allow, minus deny. IP literals and CIDR are
-// unsupported in this release and MUST error rather than be silently
+// Resolve validates and normalizes the configured entries. IP literals and
+// CIDR are unsupported in this release and MUST error rather than be silently
 // dropped.
-func Resolve(mode string, bundleNames, allow, deny []string) (*Policy, error) {
+func Resolve(mode string, allow, deny []string) (*Policy, error) {
 	p := &Policy{Mode: mode, Audit: true}
 	seen := map[string]bool{}
 	addAllow := func(d string) {
@@ -133,15 +45,6 @@ func Resolve(mode string, bundleNames, allow, deny []string) (*Policy, error) {
 		if d != "" && !seen[d] {
 			seen[d] = true
 			p.Allow = append(p.Allow, d)
-		}
-	}
-	for _, b := range bundleNames {
-		domains, ok := Bundles[b]
-		if !ok {
-			return nil, fmt.Errorf("unknown bundle %q (known bundles: %s)", b, strings.Join(BundleNames(), ", "))
-		}
-		for _, d := range domains {
-			addAllow(d)
 		}
 	}
 	for _, d := range allow {

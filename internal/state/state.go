@@ -46,13 +46,20 @@ type BoxMeta struct {
 	// pointed at one. `rm` reclaims only what agentbox made: deleting a
 	// pinned [image].ref would take out an image the user owns, and quite
 	// possibly one other things on the host depend on.
-	ImageBuilt     bool      `json:"image_built"`
-	MaskDigest     string    `json:"mask_digest"`
-	MaskMode       string    `json:"mask_mode"`
-	ForceIsolation string    `json:"force_isolation,omitempty"` // recorded and surfaced
-	MemoryLimit    string    `json:"memory_limit"`
-	CreatedAt      time.Time `json:"created_at"`
-	LastExecAt     time.Time `json:"last_exec_at"`
+	ImageBuilt     bool   `json:"image_built"`
+	MaskDigest     string `json:"mask_digest"`
+	MaskMode       string `json:"mask_mode"`
+	ForceIsolation string `json:"force_isolation,omitempty"` // recorded and surfaced
+	// HostGatewayOnBridge records that the box's bridge carries the host's own
+	// address, because this engine could not create one without it. The host is
+	// then reachable from inside the box on that address, which is a path out
+	// that the egress proxy never sees. It is recorded at creation and warned
+	// about on every invocation: the box has to be recreated on an engine that
+	// can isolate the bridge for the property to come back.
+	HostGatewayOnBridge bool      `json:"host_gateway_on_bridge,omitempty"`
+	MemoryLimit         string    `json:"memory_limit"`
+	CreatedAt           time.Time `json:"created_at"`
+	LastExecAt          time.Time `json:"last_exec_at"`
 	// VMTierNoticed records that the one-time notice about auto-selecting the
 	// vm tier has been shown for this workspace.
 	VMTierNoticed bool `json:"vm_tier_noticed,omitempty"`

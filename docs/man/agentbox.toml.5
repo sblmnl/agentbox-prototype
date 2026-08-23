@@ -66,9 +66,6 @@ open, proxy, off
 .B security.mask_mode
 view, auto, filter
 .TP
-.B security.strip_setuid
-false, true
-.TP
 .B workspace.readonly
 false, true
 .TP
@@ -90,13 +87,30 @@ configuration doing its job. A flag both overrides the workspace value and
 clears the warning, because a flag is typed by the person at the prompt.
 .PP
 .B network.allow
-and
-.B network.bundles
-are not ranked \(em declaring the registries a project needs is the ordinary
+is not ranked \(em declaring the registries a project needs is the ordinary
 case. Use
 .B agentbox config --origin
 to see where a domain came from.
+.PP
+Two settings are disclosed on every invocation whichever layer set them,
+because their consequences are least visible from outside the box:
+.B "security.vm.nested_docker = true"
+and a non-empty
+.BR security.container.cap_add .
 .SH SCHEMA
+Every key below is required unless its comment says otherwise: agentbox has no
+defaults layer, so a missing key is an error naming it (exit 78) rather than a
+value agentbox chose.
+.B agentbox init
+writes this file complete.
+.PP
+Collections are the exception \(em an absent
+.BR network.allow ,
+.BR network.deny ,
+.B image.build_args
+or
+.B [variables]
+is an empty set, which is not a default and cannot grow behind anyone's back.
 .nf
 version = 1                      # required; only 1 is supported
 
@@ -108,26 +122,16 @@ idle_timeout    = "30m"
 mount    = "/workspace"
 readonly = false
 
-[toolchains]                     # preset toolchains, installed pinned
-# node   = "24"
-# python = "3.13"
-# go     = "1.26.5"
-
-[image]
-# ref        = "ghcr.io/me/box:2026-06"   # used verbatim; toolchains ignored
-# dockerfile = "Dockerfile"               # built as-is; toolchains ignored
-base         = "ubuntu:26.04"
-packages     = []
+[image]                          # exactly one of ref or dockerfile is required
+# ref        = "ghcr.io/me/box:2026-06"     # used verbatim; agentbox builds nothing
+dockerfile   = "agentbox.dockerfile"        # yours; agentbox init writes one
 # [image.build_args]
-
-[agents]
-install = []                     # e.g. ["claude-code"]; init scaffolds this
-channel = "stable"               # stable | latest
+# There is no [toolchains], no [agents] and no base to layer onto: what a box
+# contains is stated in the project's own Dockerfile.
 
 [network]
 mode    = "proxy"                # off | proxy | open
-bundles = []
-allow   = []
+allow   = []                     # every domain the box may reach; nothing implied
 deny    = []                     # evaluated first, always wins
 audit   = true
 
@@ -145,7 +149,6 @@ nofile     = 65536
 [security]
 min_isolation = "container"      # container | vm
 # backend     = "container"
-strip_setuid  = true
 mask_mode     = "auto"           # auto | view | filter
 
 [security.container]
@@ -173,25 +176,45 @@ names = []
 .fi
 .SH KEY NOTES
 .SS Choosing the image
+The image a box runs is the project's. agentbox installs no toolchain and no
+agent: an installer it maintained would assume a base image, a package
+manager and an upstream layout that the next project changes.
+.PP
 Three mutually exclusive strategies, highest precedence first.
 .B [image].ref
-names a prebuilt image used verbatim; agentbox builds nothing and declared
-toolchains are ignored.
+names a prebuilt image used verbatim; agentbox builds nothing and
+.B [image].packages
+is ignored.
 .B [image].dockerfile
-names a Dockerfile built as-is; a relative path resolves against the
-directory of the config file that set it, and the build context holds only
-the Dockerfile, so it must be self-contained. Otherwise agentbox generates a
-Dockerfile from
-.BR [image].base ,
-.B [toolchains]
+names a Dockerfile the project owns, built as-is \(em what
+.B agentbox init
+scaffolds as
+.BR agentbox.dockerfile .
+A relative path resolves against the directory of the config file that set
+it; the tag is a digest of the file's contents, so editing it rebuilds; and
+the build context holds only the Dockerfile, so it must be self-contained
+(install with RUN, not COPY; use
+.B [image].ref
+for an image whose build needs a context). Otherwise agentbox generates its
+baseline from
+.B [image].base
 and
 .BR [image].packages ,
 tagging it by a digest of those features so identical configuration reuses
 one image.
 .PP
-A toolchain value of
-.B "none"
-excludes a toolchain a lower layer enabled.
+Whatever the image, agentbox requires of it: a user named
+.B agent
+at the uid/gid of the
+.B AGENTBOX_UID
+and
+.B AGENTBOX_GID
+build args it passes on every build, with home /home/agent; nothing that must
+survive under /home/agent, which a persistent volume shadows at run time; and
+whatever the agent needs on PATH. Under the vm tier with
+.BR "[security.vm].guest_root = \(dqallow\(dq" ,
+.B AGENTBOX_GUEST_ROOT=allow
+is passed as well.
 .SS security.min_isolation
 The weakest tier the project accepts. If no available backend meets it,
 agentbox exits 69 naming what is missing rather than running somewhere

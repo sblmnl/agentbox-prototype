@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-  # toolchain-build below depends on third-party infrastructure that moves on
-  # its own schedule, not on ours, so it also runs nightly rather than only
-  # when someone happens to touch the repo.
+  # baseline-image-build below depends on infrastructure that moves on its own
+  # schedule, not on ours -- the base image and its apt feeds -- so it also
+  # runs nightly rather than only when someone happens to touch the repo.
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:
@@ -120,7 +120,17 @@ jobs:
           ./agentbox help
           ./agentbox version --json
           mkdir -p /tmp/smoke && cd /tmp/smoke && git init -q .
+          # A project with no configuration at all is refused, naming the keys
+          # and the fix: agentbox has no defaults to fall back on.
+          rc=0; $GITHUB_WORKSPACE/agentbox status || rc=$?
+          test "$rc" = "78"
+          $GITHUB_WORKSPACE/agentbox status 2>&1 | grep -q "agentbox init"
+
           $GITHUB_WORKSPACE/agentbox init
+          # init hands the project an image it owns, and a config that uses it.
+          test -f agentbox.dockerfile
+          grep -q 'dockerfile = "agentbox.dockerfile"' agentbox.toml
+          # And what it wrote is complete: nothing left for agentbox to assume.
           $GITHUB_WORKSPACE/agentbox config --origin > /dev/null
           $GITHUB_WORKSPACE/agentbox status
           # --dry-run is the inspection surface: it must produce the whole
@@ -131,48 +141,38 @@ jobs:
           printf 'version = 1\n[hooks]\npre_up = ["true"]\n' > agentbox.toml
           rc=0; $GITHUB_WORKSPACE/agentbox config || rc=$?
           test "$rc" = "78"
-          # A workspace config that weakens a security key must say so on
-          # every invocation.
-          printf 'version = 1\n[network]\nmode = "open"\n' > agentbox.toml
+          # So must a key that used to install into the image, or grant egress
+          # nobody wrote down: the box would otherwise come up missing the
+          # toolchain the config asked for, or reaching hosts it never named.
+          for removed in 'toolchains]\nnode = "24"' 'network]\nbundles = ["github"]'; do
+            printf "version = 1\n[$removed\n" > agentbox.toml
+            rc=0; $GITHUB_WORKSPACE/agentbox config || rc=$?
+            test "$rc" = "78"
+          done
+          # A workspace config that weakens a security key relative to the
+          # user's own must say so on every invocation. Both files are
+          # complete: an incomplete one is refused before it can warn.
+          rm -f agentbox.toml && $GITHUB_WORKSPACE/agentbox init
+          mkdir -p ~/.config/agentbox
+          printf 'version = 1\n[network]\nmode = "proxy"\n' > ~/.config/agentbox/config.toml
+          sed -i 's/^mode = "proxy"/mode = "open"/' agentbox.toml
           $GITHUB_WORKSPACE/agentbox config 2>&1 >/dev/null | grep -q "network.mode"
+          rm -f ~/.config/agentbox/config.toml
 
-  # Every other test in this file asserts over the *text* of the generated
-  # Dockerfile, which can never catch upstream drift: a recipe that names a
-  # package no feed carries, or a repo layout that moved, passes those tests
-  # and fails every real build. The toolchain recipes are also the one part of
-  # agentbox that depends on infrastructure nobody here controls — third-party
-  # apt repos, signing keys, release tarballs, distro package names.
+  # Every other test in this file asserts over the *text* of a Dockerfile,
+  # which can never catch upstream drift: a step that names a package no feed
+  # carries, or a base image whose layout moved, passes those tests and fails
+  # every real build. So this job builds the baseline for real and asserts the
+  # box image contract against the running image.
   #
-  # So this job builds each toolchain for real and runs the installed compiler,
-  # asserting it is the *requested* version. Verification asserts rather than
-  # prints on purpose: a toolchain that installs to a path the `agent` user
-  # cannot reach is a silent fallback to whatever the distro ships, which is
-  # exactly the failure a `--version` smoke test scrolls straight past.
-  toolchain-build:
+  # There is one way to get a box image and it is the project's own file, so
+  # what is built here is exactly what `agentbox init` writes.
+  #
+  # The checks assert rather than print on purpose. A setuid bit that survived
+  # the strip, or a sudo left installed and inert, is exactly the kind of
+  # failure a `--version` smoke test scrolls straight past.
+  baseline-image-build:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - toolchain: node
-            version: "24"
-            verify: node --version | grep -q '^v24\.' && npm --version >/dev/null
-          - toolchain: dotnet
-            version: "10"
-            verify: dotnet --list-sdks | grep -q '^10\.'
-          - toolchain: python
-            version: "3.13"
-            # The uv-managed interpreter must be the one on PATH for the
-            # unprivileged user — not merely present somewhere. Asserting the
-            # path too, so a distro python arriving as some package's
-            # dependency and winning the lookup fails the job.
-            verify: test "$(command -v python3)" = /usr/local/bin/python3 && python3 --version | grep -q '^Python 3\.13\.' && python --version | grep -q '^Python 3\.13\.'
-          - toolchain: go
-            version: "1.26.5"
-            verify: go version | grep -q 'go1\.26\.5'
-          - toolchain: rust
-            version: stable
-            verify: rustc --version >/dev/null && cargo --version >/dev/null
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -180,27 +180,48 @@ jobs:
           go-version-file: go.mod
       - name: build agentbox
         run: go build -trimpath -o "$RUNNER_TEMP/agentbox" ./cmd/agentbox
-      - name: build the ${{ matrix.toolchain }} image
+      - name: build the scaffolded baseline image
         run: |
           set -eux
-          proj="$RUNNER_TEMP/tc"
+          proj="$RUNNER_TEMP/baseline"
           mkdir -p "$proj" && git -C "$proj" init -q
-          printf 'version = 1\n[toolchains]\n%s = "%s"\n' \
-            '${{ matrix.toolchain }}' '${{ matrix.version }}' > "$proj/agentbox.toml"
-          cd "$proj" && "$RUNNER_TEMP/agentbox" build
-      - name: run the installed ${{ matrix.toolchain }} toolchain
-        # Through the environment, not ${{ }} interpolation: the snippets
-        # contain their own quoting, which would not survive being pasted
-        # inside a shell string.
-        env:
-          VERIFY: ${{ matrix.verify }}
+          cd "$proj"
+          "$RUNNER_TEMP/agentbox" init
+          test -f agentbox.dockerfile
+          grep -q 'dockerfile = "agentbox.dockerfile"' agentbox.toml
+          "$RUNNER_TEMP/agentbox" build
+      - name: assert the box image contract
         run: |
           set -eux
-          # One toolchain per runner, so the build leaves exactly one image.
+          # One project per runner, so the build leaves exactly one image.
           tag=$(docker images --filter=reference='agentbox/dev:*' --format '{{.Repository}}:{{.Tag}}')
           test "$(printf '%s\n' "$tag" | grep -c .)" = 1
           # No --user: the image's own USER (agent) is what the box runs as.
-          docker run --rm -e VERIFY "$tag" bash -lc 'eval "$VERIFY"'
+          docker run --rm "$tag" bash -lc '
+            set -eux
+            test "$(id -un)" = agent
+            test "$(id -u)" = "'"$(id -u)"'"
+            test "$HOME" = /home/agent
+            git config --system --get safe.directory | grep -qx "\*"
+            # guest_root defaults to deny under the container tier.
+            ! command -v sudo
+            # The strip runs last, so nothing may still carry the bits.
+            test -z "$(find / -xdev -perm /6000 -type f 2>/dev/null)"
+          '
+      - name: assert sudo survives the strip under guest root
+        # The vm tier builds the same image with AGENTBOX_GUEST_ROOT=allow, and
+        # a sudo that lost its setuid bit there is installed, on PATH and
+        # inert. On Ubuntu `sudo` is a symlink through /etc/alternatives to a
+        # differently-named binary, which is how an earlier spelling of the
+        # strip passed every text test and shipped a box that could not reach
+        # root — so this is asserted against a running image, not the source.
+        run: |
+          set -eux
+          cd "$RUNNER_TEMP/baseline"
+          img=$(docker build -q --build-arg AGENTBOX_GUEST_ROOT=allow \
+            --build-arg "AGENTBOX_UID=$(id -u)" --build-arg "AGENTBOX_GID=$(id -g)" \
+            -f agentbox.dockerfile .)
+          docker run --rm "$img" bash -lc 'set -eux; test "$(sudo -n id -u)" = 0'
 
   man-lint:
     runs-on: ubuntu-latest

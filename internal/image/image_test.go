@@ -9,118 +9,109 @@ import (
 	"github.com/sblmnl/agentbox/internal/config"
 )
 
-func cfgWith(t *testing.T, toml string) *config.Config {
-	t.Helper()
-	tmp := t.TempDir()
-	res, err := config.Load(config.LoadOptions{UserConfigDir: tmp})
+func cfg() *config.Config { return &config.Config{} }
+
+func TestRefVerbatim(t *testing.T) {
+	c := cfg()
+	c.Image.Ref = "ghcr.io/me/box:2026-06"
+	res, err := Resolve(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := res.Config
-	return cfg
-}
-
-func TestDigestDeterministicAndBackendIndependent(t *testing.T) {
-	cfg := cfgWith(t, "")
-	cfg.Toolchains = map[string]string{"node": "24", "go": "none"}
-	cfg.Image.Packages = []string{"graphviz", "postgresql-client"}
-
-	d1 := FeaturesFrom(cfg).Digest()
-	d2 := FeaturesFrom(cfg).Digest()
-	if d1 != d2 {
-		t.Error("digest must be deterministic")
-	}
-	cfg.Security.VM.GuestRoot = "deny"
-	cfg.Security.Container.ReadOnlyRoot = false
-	if FeaturesFrom(cfg).Digest() != d1 {
-		t.Error("backend/security settings must not affect the feature digest")
-	}
-	// "none" toolchains are excluded.
-	feats := FeaturesFrom(cfg)
-	if _, ok := feats.Toolchains["go"]; ok {
-		t.Error("toolchain \"none\" must be absent from features")
-	}
-	// Package order does not matter.
-	cfg.Image.Packages = []string{"postgresql-client", "graphviz"}
-	if FeaturesFrom(cfg).Digest() != d1 {
-		t.Error("package order must not affect the digest")
-	}
-	if !strings.HasPrefix(feats.Tag(), "agentbox/dev:") || len(feats.Digest()) != 16 {
-		t.Errorf("tag format: %s", feats.Tag())
-	}
-}
-
-func TestRefVerbatim(t *testing.T) {
-	cfg := cfgWith(t, "")
-	cfg.Image.Ref = "ghcr.io/me/box:2026-06"
-	cfg.Toolchains = map[string]string{"node": "24"}
-	res := Resolve(cfg)
 	if res.Ref != "ghcr.io/me/box:2026-06" || res.Source != "config-ref" {
 		t.Errorf("resolution: %+v", res)
 	}
-	if len(res.Warnings) == 0 {
-		t.Error("toolchain mismatch with explicit ref must warn")
+	if res.LocalBuild() {
+		t.Error("a pinned ref is never built by agentbox")
+	}
+	if len(res.Warnings) != 0 {
+		t.Errorf("a pinned ref alone must resolve without warnings: %q", res.Warnings)
 	}
 }
 
-func TestDefaultBaseIsUbuntu2604(t *testing.T) {
-	cfg := cfgWith(t, "")
-	if cfg.Image.Base != "ubuntu:26.04" {
-		t.Errorf("default base = %q, want ubuntu:26.04", cfg.Image.Base)
+// A project that says nothing about its image gets an error, not a box built
+// from something agentbox picked. This is the refusal path, so it is asserted
+// on directly.
+func TestNoImageIsAnError(t *testing.T) {
+	_, err := Resolve(cfg())
+	if err == nil {
+		t.Fatal("a project with neither [image].ref nor [image].dockerfile must be refused")
+	}
+	if _, ok := err.(ErrNoImage); !ok {
+		t.Fatalf("want ErrNoImage, got %T", err)
+	}
+	// The refusal has to carry the way out, both of them, by name.
+	for _, want := range []string{"dockerfile", "ref", "agentbox init"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not mention %q:\n%s", want, err)
+		}
 	}
 }
 
 func TestDockerfileSourceBuildsUserFileByContent(t *testing.T) {
-	cfg := cfgWith(t, "")
+	c := cfg()
 	dir := t.TempDir()
-	path := filepath.Join(dir, "Dockerfile")
+	path := filepath.Join(dir, "agentbox.dockerfile")
 	if err := os.WriteFile(path, []byte("FROM ubuntu:26.04\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Image.Dockerfile = path
-	cfg.Toolchains = map[string]string{"node": "24"}
+	c.Image.Dockerfile = path
 
-	res := Resolve(cfg)
+	res, err := Resolve(c)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if res.Source != "dockerfile" || !res.LocalBuild() {
 		t.Errorf("resolution: %+v", res)
 	}
-	want := "agentbox/dev:" + DockerfileDigest([]byte("FROM ubuntu:26.04\n"))
+	want := "agentbox/box:" + DockerfileDigest([]byte("FROM ubuntu:26.04\n"))
 	if res.Ref != want {
 		t.Errorf("ref = %q, want %q (content-addressed)", res.Ref, want)
 	}
-	if len(res.Warnings) == 0 {
-		t.Error("declared toolchains with a custom Dockerfile must warn they are ignored")
+	if len(res.Warnings) != 0 {
+		t.Errorf("a project's own Dockerfile must resolve without warnings: %q", res.Warnings)
 	}
 
 	// Editing the file changes the tag so a rebuild is triggered.
 	if err := os.WriteFile(path, []byte("FROM ubuntu:26.04\nRUN true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if Resolve(cfg).Ref == want {
+	res2, err := Resolve(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Ref == want {
 		t.Error("editing the Dockerfile must change the resolved tag")
 	}
 }
 
 func TestDockerfileMissingWarnsButStaysStable(t *testing.T) {
-	cfg := cfgWith(t, "")
-	cfg.Image.Dockerfile = filepath.Join(t.TempDir(), "nope.Dockerfile")
-	res := Resolve(cfg)
+	c := cfg()
+	c.Image.Dockerfile = filepath.Join(t.TempDir(), "nope.dockerfile")
+	res, err := Resolve(c)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if res.Source != "dockerfile" || res.Ref == "" {
 		t.Errorf("a missing Dockerfile must still yield a stable dockerfile resolution: %+v", res)
 	}
 	if len(res.Warnings) == 0 {
 		t.Error("a missing Dockerfile must warn")
 	}
-	if Resolve(cfg).Ref != res.Ref {
+	res2, _ := Resolve(c)
+	if res2.Ref != res.Ref {
 		t.Error("the path-based fallback tag must be stable")
 	}
 }
 
 func TestRefWinsOverDockerfile(t *testing.T) {
-	cfg := cfgWith(t, "")
-	cfg.Image.Ref = "ghcr.io/me/box:1"
-	cfg.Image.Dockerfile = "/tmp/whatever"
-	res := Resolve(cfg)
+	c := cfg()
+	c.Image.Ref = "ghcr.io/me/box:1"
+	c.Image.Dockerfile = "/tmp/whatever"
+	res, err := Resolve(c)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if res.Source != "config-ref" {
 		t.Errorf("ref must take precedence: %+v", res)
 	}
@@ -135,137 +126,103 @@ func TestRefWinsOverDockerfile(t *testing.T) {
 	}
 }
 
-func TestClaudeCodeInstalledViaApt(t *testing.T) {
-	cfg := cfgWith(t, "")
-	cfg.Agents.Install = []string{"claude-code"}
-	df := Dockerfile(cfg, 1000, 1000)
-	for _, want := range []string{
-		"downloads.claude.ai/keys/claude-code.asc",          // official signing key
-		"downloads.claude.ai/claude-code/apt/stable stable", // stable suite by default
-		"31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE",          // verified fingerprint
-		"apt-get install -y --no-install-recommends claude-code",
-	} {
-		if !strings.Contains(df, want) {
-			t.Errorf("claude-code apt install missing %q", want)
-		}
-	}
-	if strings.Contains(df, "npm install -g @anthropic-ai/claude-code") {
-		t.Error("claude-code must no longer be installed via npm")
-	}
-	// [agents].channel = latest selects the latest apt suite.
-	cfg.Agents.Channel = "latest"
-	if !strings.Contains(Dockerfile(cfg, 1000, 1000), "claude-code/apt/latest latest") {
-		t.Error("channel = latest must select the latest apt suite")
-	}
-}
-
-// Every apt-repo step verifies a signing-key fingerprint with gpg, which the
-// base images do not ship: gnupg must be installed before the first use, or
-// the build dies with "gpg: not found" and the key goes unverified.
-func TestGpgInstalledBeforeFirstUse(t *testing.T) {
-	cfg := cfgWith(t, "")
-	cfg.Toolchains = map[string]string{"node": "24", "dotnet": "10", "python": "3.13", "go": "1.26.0", "rust": "stable"}
-	cfg.Agents.Install = []string{"claude-code"}
-	df := Dockerfile(cfg, 1000, 1000)
-
-	install := strings.Index(df, "gnupg")
-	if install < 0 {
-		t.Fatal("gnupg is never installed, but the generated steps invoke gpg")
-	}
-	use := strings.Index(df, "gpg --")
-	if use < 0 {
-		t.Fatal("no gpg invocation found; this test no longer guards anything")
-	}
-	if use < install {
-		t.Errorf("gpg is invoked at byte %d, before gnupg is installed at %d", use, install)
-	}
-}
-
-// dotnet comes from the distro archive: packages.microsoft.com ships no .NET
-// SDK for Ubuntu >= 22.04, so pointing apt at it added a third-party trust
-// anchor and then failed to find the package.
-func TestDotnetFromDistroArchive(t *testing.T) {
-	cfg := cfgWith(t, "")
-	cfg.Toolchains = map[string]string{"dotnet": "10"}
-	df := Dockerfile(cfg, 1000, 1000)
-
-	if !strings.Contains(df, "apt-get install -y --no-install-recommends dotnet-sdk-10.0") {
-		t.Error("dotnet toolchain must install dotnet-sdk-10.0")
-	}
-	if strings.Contains(df, "packages.microsoft.com") {
-		t.Error("dotnet must not add the packages.microsoft.com repo: it carries no SDK for this release")
-	}
-	if strings.Contains(df, "sources.list.d/microsoft.list") {
-		t.Error("dotnet must not add a microsoft apt source")
-	}
-}
-
-// uv is the sole source of python. The build runs as root and the box runs as
-// `agent` over a persistent /home/agent volume that shadows the image, so an
-// interpreter under either home is unreachable; and a distro python installed
-// beside it silently answers `python3` at a version nobody asked for.
-func TestPythonIsSolelyUvManaged(t *testing.T) {
-	cfg := cfgWith(t, "")
-	cfg.Toolchains = map[string]string{"python": "3.13"}
-	df := Dockerfile(cfg, 1000, 1000)
-
-	if !strings.Contains(df, "UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_PYTHON_BIN_DIR=/usr/local/bin") {
-		t.Error("the managed interpreter must be installed under /opt, not a home directory")
-	}
-	if !strings.Contains(df, "uv python install --default 3.13") {
-		t.Error("the pinned interpreter must be installed as the default python/python3")
-	}
-	if !strings.Contains(df, "ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python") {
-		t.Error("UV_PYTHON_INSTALL_DIR must persist into the image so uv resolves it at runtime")
-	}
-	// No second interpreter, and no pipx: `uv tool install` covers it.
-	for _, forbid := range []string{"install -y --no-install-recommends python3", "pipx", "PIPX_"} {
-		if strings.Contains(df, forbid) {
-			t.Errorf("python toolchain must not install %q alongside the uv interpreter", forbid)
-		}
-	}
-	// The build asserts the interpreter on PATH is the requested one.
-	if !strings.Contains(df, "python: wanted 3.13, got") {
-		t.Error("the build must fail when the python on PATH is not the requested version")
-	}
-}
-
-func TestDockerfileRequirements(t *testing.T) {
-	cfg := cfgWith(t, "")
-	cfg.Toolchains = map[string]string{"node": "24"}
-	cfg.Agents.Install = []string{"claude-code"}
-	df := Dockerfile(cfg, 1000, 1000)
+func TestScaffoldRequirements(t *testing.T) {
+	df := Scaffold()
 
 	for _, want := range []string{
-		"useradd -m -u",                     // non-root user at invoking uid
-		"userdel",                           // reclaiming an existing uid (ubuntu at 1000)
-		"AGENTBOX_GUEST_ROOT=deny",          // sudo varies by build arg, not by image
-		"apt-get purge -y sudo",             // no sudo under container
-		"chmod a-s",                         // strip setuid/setgid
-		"fingerprint mismatch",              // signing key verified against a constant
-		"NPM_CONFIG_PREFIX=/home/agent",     // caches under home
-		"safe.directory",                    // git safe.directory *
-		"DOTNET_CLI_TELEMETRY_OPTOUT=1",     // telemetry opt-outs
-		"CLAUDE_CODE_DISABLE_AUTOUPDATER=1", // self-updater disables
-		"ripgrep",                           // baseline tooling
+		"FROM " + ScaffoldBase,
+		"useradd -m -u",            // non-root user at the invoking uid
+		"userdel",                  // reclaiming an existing uid (ubuntu at 1000)
+		"AGENTBOX_GUEST_ROOT=deny", // sudo varies by build arg, not by image
+		"apt-get purge -y sudo",    // no sudo under container
+		"chmod a-s",                // strip setuid/setgid
+		"safe.directory",           // git safe.directory *
 		"USER agent",
+		"WORKDIR /home/agent",
 	} {
 		if !strings.Contains(df, want) {
-			t.Errorf("Dockerfile missing %q", want)
+			t.Errorf("scaffolded Dockerfile missing %q", want)
 		}
 	}
 	for _, forbid := range []string{"API_KEY", "ANTHROPIC_API_KEY", "GH_TOKEN"} {
 		if strings.Contains(df, forbid) {
-			t.Errorf("Dockerfile must not embed credentials (%s)", forbid)
+			t.Errorf("scaffolded Dockerfile must not embed credentials (%s)", forbid)
 		}
 	}
-	// Deterministic output.
-	if Dockerfile(cfg, 1000, 1000) != df {
-		t.Error("Dockerfile generation must be deterministic")
+	if Scaffold() != df {
+		t.Error("scaffold generation must be deterministic")
 	}
-	// strip_setuid off removes the chmod pass.
-	cfg.Security.StripSetuid = false
-	if strings.Contains(Dockerfile(cfg, 1000, 1000), "chmod a-s") {
-		t.Error("strip_setuid = false must omit the setuid strip")
+	// It states what agentbox needs of any image, in the words the docs cite.
+	if !strings.Contains(uncomment(df), BoxImageContract) {
+		t.Error("the scaffolded Dockerfile must carry the box image contract verbatim")
 	}
+	for _, want := range []string{"[image].dockerfile", "--recreate --rebuild"} {
+		if !strings.Contains(df, want) {
+			t.Errorf("scaffolded Dockerfile does not explain %q", want)
+		}
+	}
+}
+
+// The scaffold installs a shell and nothing else. Every toolchain and every
+// agent agentbox used to install assumed a base image, a package manager and an
+// upstream layout that the next project changes; what a box contains is stated
+// by the project, in the file it owns, so nothing here may grow an installer
+// back.
+func TestScaffoldInstallsNoToolchainOrAgent(t *testing.T) {
+	df := Scaffold()
+	for _, forbid := range []string{
+		"nodesource", "deb.nodesource.com", "nodejs",
+		"astral.sh", "uv python install",
+		"dotnet-sdk", "packages.microsoft.com",
+		"dl.google.com/go", "/usr/local/go",
+		"rustup", "cargo",
+		"claude-code", "downloads.claude.ai",
+	} {
+		if strings.Contains(df, forbid) {
+			t.Errorf("the scaffolded baseline installs %q; that is the project's decision, not agentbox's", forbid)
+		}
+	}
+}
+
+// sudo is the one setuid binary that survives the strip, and only where the
+// tier grants guest root. A stripped sudo is installed, on PATH and inert -- a
+// box that cannot reach root and cannot say why.
+//
+// It is restored after the strip rather than excluded from it because on
+// Ubuntu `sudo` is a symlink through /etc/alternatives to a differently-named
+// binary: an exclusion by the path `command -v` reports does not match the
+// file `find` visits, which is how this passed a text test and shipped a box
+// with an inert sudo.
+func TestSetuidStripRestoresSudoOnlyUnderGuestRoot(t *testing.T) {
+	df := Scaffold()
+
+	strip := strings.Index(df, "chmod a-s")
+	if strip < 0 {
+		t.Fatal("the scaffolded baseline must strip setuid/setgid bits")
+	}
+	if restore := strings.Index(df, "chmod u+s"); restore < strip {
+		t.Error("sudo's bit must be restored after the strip, not excluded from it")
+	}
+	if !strings.Contains(df, `bin=$(readlink -f "$(command -v sudo)")`) {
+		t.Error("the restore must resolve the alternatives symlink to the file find visits")
+	}
+	if !strings.Contains(df, `su agent -s /bin/sh -c 'sudo -n true'`) {
+		t.Error("the build must prove sudo still works as the unprivileged user, not assume it")
+	}
+	// The strip runs last: an install layer added after it would keep its bits.
+	for _, earlier := range []string{"useradd -m -u", "apt-get purge -y sudo", "safe.directory"} {
+		if i := strings.Index(df, earlier); i > strip {
+			t.Errorf("%q is generated after the setuid strip, so its setuid bits survive", earlier)
+		}
+	}
+}
+
+// uncomment strips the "# " the scaffold's header carries, so prose embedded
+// in it can be compared against its source constant.
+func uncomment(df string) string {
+	var out []string
+	for _, line := range strings.Split(df, "\n") {
+		out = append(out, strings.TrimPrefix(strings.TrimPrefix(line, "#"), " "))
+	}
+	return strings.Join(out, "\n")
 }

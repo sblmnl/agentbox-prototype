@@ -51,15 +51,15 @@ warn() { printf 'agentbox-dev-up: warning: %s\n' "$*" >&2; }
 die()  { printf 'agentbox-dev-up: %s\n' "$*" >&2; exit 1; }
 
 # Root, or nothing: dockerd needs it, and so do the mounts below. sudo is
-# present only when the box was built with [security.vm].guest_root = "allow"
-# and [security].strip_setuid = false -- the second is easy to miss, because a
-# sudo whose setuid bit was stripped is installed, on PATH, and useless.
+# present only when the box was built with [security.vm].guest_root = "allow";
+# that is also the one case in which the baseline image's setuid strip spares
+# sudo's own bit, since a stripped sudo is installed, on PATH, and useless.
 require_root() {
   [ "$(id -u)" -eq 0 ] && return 0
   command -v sudo >/dev/null 2>&1 ||
     die "must run as root, and this box has no sudo. The repository's agentbox.toml
-sets both of the keys that put one here; check it has not been trimmed:
-  [security.vm] guest_root = \"allow\"   and   [security] strip_setuid = false"
+sets the key that puts one here; check it has not been trimmed:
+  [security.vm] guest_root = \"allow\""
   exec sudo -E "$0" "$@"
 }
 
@@ -271,7 +271,7 @@ report_kvm() {
   if [ -e /dev/kvm ] && grep -qw kvm /proc/misc; then
     say "/dev/kvm is usable: the nested vm tier is available"
   else
-    warn "no usable KVM in this box: nested boxes can only run at the container tier (see dev/README.md)"
+    warn "no usable KVM in this box: nested boxes can only run at the container tier (see .agentbox/README.md)"
   fi
 }
 

@@ -12,13 +12,15 @@ import (
 
 // Layer names used in --origin output, lowest precedence first.
 //
-// Four layers, and the order is the whole contract: compiled-in defaults, the
-// user's own configuration, the workspace's committed configuration, and the
-// flags typed at the prompt. There is deliberately no system layer, no
-// environment layer and no profile layer -- each was a place a value could
-// come from that nobody thought to look at.
+// Three layers, and the order is the whole contract: the user's own
+// configuration, the workspace's committed configuration, and the flags typed
+// at the prompt. Every one of them is a thing the user wrote. There is
+// deliberately no compiled-in defaults layer -- a value agentbox picked would
+// be a value nobody can see in a file, and the keys it would have covered are
+// required instead (required.go) -- and no system, environment or profile
+// layer, each of which was a place a value could come from that nobody thought
+// to look at.
 const (
-	LayerBuiltin   = "built-in"
 	LayerUser      = "user"
 	LayerWorkspace = "workspace"
 	LayerFlags     = "flags"
@@ -28,7 +30,6 @@ const (
 type LoadOptions struct {
 	WorkspaceRoot string
 	ConfigFile    string // --config: replaces the workspace layer
-	NoConfig      bool   // --no-config: built-in defaults only
 	UserConfigDir string // override for tests; "" = $XDG_CONFIG_HOME/agentbox
 }
 
@@ -40,6 +41,8 @@ type Result struct {
 	Warnings []string
 	// Layers actually applied, in order, for diagnostics.
 	Layers []string
+	// Files actually read, in order, for the incomplete-config message.
+	Files []string
 	// WorkspaceFile is the workspace config actually applied, if any.
 	WorkspaceFile string
 }
@@ -82,46 +85,36 @@ func Load(opts LoadOptions) (*Result, error) {
 		return nil
 	}
 
-	builtin, err := parseTOML([]byte(BuiltinDefaults))
-	if err != nil {
-		return nil, fmt.Errorf("internal error: built-in defaults do not parse: %w", err)
+	userDir := opts.UserConfigDir
+	if userDir == "" {
+		userDir = UserConfigDir()
 	}
-	if err := apply(builtin, LayerBuiltin); err != nil {
+	if err := applyFile(res, filepath.Join(userDir, "config.toml"), LayerUser, apply); err != nil {
 		return nil, err
 	}
 
-	if !opts.NoConfig {
-		userDir := opts.UserConfigDir
-		if userDir == "" {
-			userDir = UserConfigDir()
+	// Workspace layer: exactly one file participates; both names present
+	// is an error.
+	wsFile := opts.ConfigFile
+	if wsFile == "" && opts.WorkspaceRoot != "" {
+		plain := filepath.Join(opts.WorkspaceRoot, "agentbox.toml")
+		hidden := filepath.Join(opts.WorkspaceRoot, ".agentbox.toml")
+		pOK := fileExists(plain)
+		hOK := fileExists(hidden)
+		if pOK && hOK {
+			return nil, &SchemaError{Layer: LayerWorkspace, Errors: []error{
+				errors.New("both agentbox.toml and .agentbox.toml exist in the workspace root; remove one"),
+			}}
 		}
-		if err := applyFile(res, filepath.Join(userDir, "config.toml"), LayerUser, apply); err != nil {
+		if pOK {
+			wsFile = plain
+		} else if hOK {
+			wsFile = hidden
+		}
+	}
+	if wsFile != "" {
+		if err := applyFile(res, wsFile, LayerWorkspace, apply); err != nil {
 			return nil, err
-		}
-
-		// Workspace layer: exactly one file participates; both names present
-		// is an error.
-		wsFile := opts.ConfigFile
-		if wsFile == "" && opts.WorkspaceRoot != "" {
-			plain := filepath.Join(opts.WorkspaceRoot, "agentbox.toml")
-			hidden := filepath.Join(opts.WorkspaceRoot, ".agentbox.toml")
-			pOK := fileExists(plain)
-			hOK := fileExists(hidden)
-			if pOK && hOK {
-				return nil, &SchemaError{Layer: LayerWorkspace, Errors: []error{
-					errors.New("both agentbox.toml and .agentbox.toml exist in the workspace root; remove one"),
-				}}
-			}
-			if pOK {
-				wsFile = plain
-			} else if hOK {
-				wsFile = hidden
-			}
-		}
-		if wsFile != "" {
-			if err := applyFile(res, wsFile, LayerWorkspace, apply); err != nil {
-				return nil, err
-			}
 		}
 	}
 
@@ -166,6 +159,14 @@ func finish(res *Result) (*Result, error) {
 		}
 	}
 	res.Warnings = res.Warnings[:0]
+	// Disclosure, not policy: these two are the settings whose consequences are
+	// least visible from the outside, so they are named on every invocation
+	// whichever layer asked for them. Saying so is not agentbox having an
+	// opinion about the value -- it is refusing to let the value be silent.
+	if cfg.Security.VM.NestedDocker {
+		res.Warnings = append(res.Warnings,
+			"security.vm.nested_docker = true: the box is created with every capability and an open device cgroup (guest-local, behind the KVM barrier)")
+	}
 	if len(cfg.Security.Container.CapAdd) > 0 {
 		res.Warnings = append(res.Warnings,
 			fmt.Sprintf("security.container.cap_add is non-empty (%s): added capabilities weaken the container boundary",
@@ -195,6 +196,7 @@ func applyFile(res *Result, path, layerName string, apply func(map[string]any, s
 	if layerName == LayerWorkspace {
 		res.WorkspaceFile = abs
 	}
+	res.Files = append(res.Files, abs)
 	// Record the backing file path in the origin for file-backed layers, so a
 	// relative [image].dockerfile can be resolved against the file that set
 	// it.

@@ -223,7 +223,8 @@ directory. `agentbox config --origin` shows where every key came from, and
 
 ```console
 $ cd ~/src/myapp
-$ agentbox init                  # scaffold agentbox.toml + .agentignore
+$ agentbox init                  # agentbox.toml + agentbox.dockerfile + .agentignore
+$ $EDITOR agentbox.dockerfile    # your toolchain, your agent: agentbox installs neither
 $ agentbox --dry-run             # the full plan: masks, egress, backend
 $ agentbox claude                # run the agent in the box
 ```
@@ -240,8 +241,8 @@ every invocation, naming the key and both values. See
 ## Upgrading
 
 `git pull` in your checkout, then `make install` (or `go build`) again.
-agentbox is pre-1.0 and the config schema may still change. Egress-bundle
-changes widen policy for everyone using that bundle, so they are called out
+agentbox is pre-1.0 and the config schema may still change. A newly required
+config key makes every existing config incomplete, so those are called out
 in release notes; read them before upgrading.
 
 ## Uninstalling

@@ -56,7 +56,6 @@ type Options struct {
 	Directory      string // -C
 	Workspace      string // -w
 	ConfigFile     string // -c
-	NoConfig       bool
 	Backend        string // -b
 	MinIsolation   string
 	ForceIsolation string
@@ -114,34 +113,69 @@ func (c *Ctx) emitPlanWarnings(p *Plan) {
 	}
 }
 
+// ResolveForInit builds a context with no configuration at all: workspace
+// detection and nothing else.
+//
+// `agentbox init` is the command that *produces* a configuration, so it cannot
+// require one. It also cannot require a valid one -- a project upgrading from
+// a release whose keys have since been removed has a file that no longer
+// loads, and the error telling it so points at `agentbox init`. Loading the
+// config there would close that loop with no way out.
+func ResolveForInit(opts *Options) (*Ctx, error) {
+	stderr := opts.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	startDir, real, err := detectWorkspace(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Ctx{
+		Opts:      opts,
+		StartDir:  startDir,
+		Workspace: real,
+		Key:       identity.BoxKey(real),
+		Slug:      identity.SanitizeSlug(filepath.Base(real)),
+		Store:     state.Open(opts.StateRoot),
+		Stderr:    stderr,
+	}, nil
+}
+
+func detectWorkspace(opts *Options) (startDir, root string, err error) {
+	startDir = opts.Directory
+	if startDir == "" {
+		startDir, err = os.Getwd()
+		if err != nil {
+			return "", "", Softwaref("getwd: %v", err)
+		}
+	}
+	ws, err := workspace.Detect(startDir, opts.Workspace)
+	if err != nil {
+		return "", "", Usagef("%v", err)
+	}
+	real, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		return "", "", Softwaref("resolving %s: %v", ws, err)
+	}
+	return startDir, real, nil
+}
+
 // Resolve builds the context: workspace detection, configuration load, flag
-// overlay.
+// overlay, and the completeness check that makes every value the box runs
+// under something someone wrote.
 func Resolve(opts *Options) (*Ctx, error) {
 	stderr := opts.Stderr
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	startDir := opts.Directory
-	if startDir == "" {
-		var err error
-		startDir, err = os.Getwd()
-		if err != nil {
-			return nil, Softwaref("getwd: %v", err)
-		}
-	}
-	ws, err := workspace.Detect(startDir, opts.Workspace)
+	startDir, real, err := detectWorkspace(opts)
 	if err != nil {
-		return nil, Usagef("%v", err)
-	}
-	real, err := filepath.EvalSymlinks(ws)
-	if err != nil {
-		return nil, Softwaref("resolving %s: %v", ws, err)
+		return nil, err
 	}
 
 	res, err := config.Load(config.LoadOptions{
 		WorkspaceRoot: real,
 		ConfigFile:    opts.ConfigFile,
-		NoConfig:      opts.NoConfig,
 	})
 	if err != nil {
 		return nil, asConfigErr(err)
@@ -174,6 +208,13 @@ func Resolve(opts *Options) (*Ctx, error) {
 		if err := res.ApplyFlags(flags); err != nil {
 			return nil, asConfigErr(err)
 		}
+	}
+
+	// After the flag layer, because a flag is as explicit as a file: the
+	// person at the prompt typed it. Before anything reads res.Config, because
+	// nothing downstream substitutes a value for a key that is missing.
+	if err := res.RequireComplete(); err != nil {
+		return nil, asConfigErr(err)
 	}
 
 	for _, w := range res.Warnings {

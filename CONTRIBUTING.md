@@ -42,7 +42,7 @@ $ make all            # gofmt check + vet + build + test
 
 ### Testing agentbox from inside a box
 
-`dev/` builds a base image carrying a container engine, a Kata runtime and the
+`.agentbox/` builds a base image carrying a container engine, a Kata runtime and the
 guest artifacts they need, so a box built on it can create **nested** boxes
 and drive agentbox against a real engine rather than a fake one:
 
@@ -67,7 +67,7 @@ which of the two you have and why.
 Because the rig is the default box, this repository ships a config that is
 deliberately weaker than agentbox's own defaults in three named ways, and
 agentbox warns about each on every invocation. Those warnings are expected here
-and should not be suppressed — see [dev/README.md](dev/README.md) for what each
+and should not be suppressed — see [.agentbox/README.md](.agentbox/README.md) for what each
 one buys.
 
 ## Pull requests
@@ -78,8 +78,10 @@ one buys.
    happy path.
 3. Update the docs that restate the behavior you changed: README, the
    relevant `docs/*.md`, and the man pages under `docs/man/`.
-4. Widening a network **bundle** widens every user's egress policy: bundle
-   changes must be justified in the pull request.
+4. agentbox ships no curated egress lists and no defaults. A PR that adds a
+   domain agentbox allows on a project's behalf, or a value it applies when a
+   project said nothing, is the thing this project deliberately does not do —
+   expect it to be turned down.
 5. Adding a reserved subcommand is a breaking change to the CLI contract —
    expect scrutiny of name collisions with common binaries.
 

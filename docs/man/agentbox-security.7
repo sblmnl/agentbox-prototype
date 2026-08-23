@@ -165,10 +165,37 @@ behalf, which also denies the box a DNS channel of its own. Only
 mode needs one, and there agentbox bind-mounts a generated
 .B /etc/resolv.conf
 carrying the host's real upstream nameservers.
+.SS What the allowlist does not do
+The allowlist is the project's, written in [network].allow; agentbox ships no
+curated domain sets. Three limits bound what it is worth, each verified against
+a running box.
+.PP
+It constrains who, never what: if github.com is allowed, an agent can push your
+tree to a repository it controls, and every byte of that is a permitted
+request.
+.PP
+A tunnel to an allowed domain can carry a different name. squid resolves the
+CONNECT target and then hands over an opaque TLS tunnel \(em it does not inspect
+SNI, since that would mean terminating TLS \(em so any host served by the same
+front as an allowed domain is reachable. Prefer exact hostnames to leading-dot
+wildcards, and infrastructure you control to shared CDNs.
+.PP
+The host is not on the far side of the proxy. An internal bridge removes the
+route off it, but on engines older than Docker 28 the bridge still carries the
+host's own address, so anything bound to 0.0.0.0 on the host answers from
+inside the box without passing the proxy. agentbox creates the bridge with
+gateway_mode_ipv4=isolated where the engine supports it, and warns on every
+invocation where it does not.
 .SH GUEST ROOT
-Under the container tier, guest root is denied by construction: the image
-has no sudo, setuid bits are stripped, and the backend refuses to construct
-a container-tier box that asks for guest root. The reasoning: a guest process with CAP_SYS_ADMIN could
+Under the container tier, guest root is denied by construction: the backend
+refuses to construct a container-tier box that asks for guest root, drops
+every capability, and sets no_new_privileges, so a setuid binary in the image
+cannot raise privilege even if one is present. The image's own half \(em no
+sudo, setuid bits stripped \(em belongs to the baseline agentbox generates and
+to the Dockerfile
+.B agentbox init
+scaffolds; an image supplied with [image].ref or a project's own Dockerfile
+carries whatever the project put in it, and agentbox does not audit it. The reasoning: a guest process with CAP_SYS_ADMIN could
 unmount a mask and read through it, converting every mask from a boundary
 into a suggestion \(em silently, with no error and no log line. The vm tier
 is where the frequent agent request for root can be granted, because mask

@@ -18,14 +18,18 @@ in coverage; it is a claim you cannot check before saying the work is done.
 
 | file | what it is |
 | --- | --- |
-| `Dockerfile` | the base image: engine, Kata, guest artifacts, repo tooling |
 | `rootfs/` | everything installed *into* the image, at the path it lands on |
+
+The Dockerfile itself is not in here: it is `../agentbox.dockerfile`, at the
+repository root, because that is the name every agentbox project uses for the
+image it owns and this project is not an exception.
 
 There is no config file in here. The rig is `../agentbox.toml` and nothing
 else — see below for why a second one is worse than no second one.
 
-`dev/` is the Docker build context (`make dev-image` is `docker build … dev`),
-so nothing in here runs on your machine. `rootfs/` is the image payload,
+The build context is the repository root (`make dev-image` is
+`docker build -f agentbox.dockerfile .`), so nothing in here runs on your
+machine. `rootfs/` is the image payload,
 mirroring its destination:
 
 | file | runs where |
@@ -36,14 +40,14 @@ mirroring its destination:
 | `rootfs/usr/local/bin/agentbox-dev-smoke` | drives real nested boxes through agentbox's contract |
 | `rootfs/etc/sudoers.d/20-agentbox-dev-env` | keeps the proxy variables across `sudo` |
 
-The layout is what installs them: the Dockerfile copies whole directories and
+The layout is what installs them: `agentbox.dockerfile` copies whole directories and
 names no individual file, so adding a script means adding a file and nothing
 else. It also keeps generated content out of `RUN` blocks — the sudoers
 drop-in is a file you can read and lint rather than a shell-quoted heredoc.
 
 **One filename is forbidden here: `agentbox.toml`.** Workspace detection walks
 *up* from the current directory looking for exactly that name, so a file called
-`agentbox.toml` in `dev/` would make `dev/` its own workspace root for anyone
+`agentbox.toml` in `.agentbox/` would make `.agentbox/` its own workspace root for anyone
 who ran agentbox from inside it — a second box, silently, with a different mask
 set. Config that belongs to this directory needs a different name, or it does
 not belong in a file at all.
@@ -126,18 +130,33 @@ you like.
 - The repository's own tooling: `make`, `mandoc` (for `make man-lint`), `git`
   (the ignore-matcher conformance suite shells out to `git check-ignore`), and
   `jq`.
+- **The Go toolchain**, pinned by version and verified against a digest pinned
+  here rather than fetched beside the tarball. `go.mod` decides which version
+  belongs here; a box that cannot build the binary cannot test anything.
+- **The agent** (`claude-code`, from its apt repo, key fingerprint asserted
+  before the repo is trusted).
 
-agentbox's generated Dockerfile still layers the toolchains, the agent and the
-`agent` user on top: this is `[image].base`, not `[image].dockerfile`, so
-nothing about the normal image pipeline is bypassed — which also means the rig
-tests that pipeline rather than replacing it.
+The last two are here because agentbox installs neither. There is no
+`[toolchains]` and no `[agents]`: what a box has in it is the project's
+business, expressed in the project's image, and agentbox.dockerfile is this
+project's. A team's own project says the same things in the
+`agentbox.dockerfile` that `agentbox init` writes; this one is an
+`[image].ref` instead because it also has to `COPY .agentbox/rootfs/` in, and an
+`[image].dockerfile` is built with itself as the entire context.
 
-## The three settings that are weaker than the defaults
+agentbox composes nothing on top of what it runs, so the box image contract —
+the `agent` user at the invoking uid, the sudo policy, the setuid strip — is at
+the bottom of `agentbox.dockerfile` too, exactly as it is in the file `agentbox
+init` writes for an ordinary project. `make dev-image` passes the same build
+args agentbox would.
 
-These live in `../agentbox.toml`, so they apply to this repository's default
-box and to anyone who clones it. agentbox warns about each of them on every
-invocation. That is working as intended — it is how a weakening announces
-itself — and here is what each one buys.
+## The two settings that are weaker than a normal project's
+
+agentbox has no defaults, so "weaker than the default" is not a thing that can
+be said any more: `../agentbox.toml` states every value this box runs under,
+and two of them are looser than what a project not building agentbox would
+write. agentbox names both on every invocation. That is working as intended —
+it is how a loosening announces itself — and here is what each one buys.
 
 **`[security.vm].nested_docker = true`** — the box is created with every
 capability, an unconfined seccomp and AppArmor profile, and an open device
@@ -158,13 +177,6 @@ deployment turns that half off with the runtime handler's
 than through CRI, so that option never applies to it. Passing no host devices
 at all is both the fix and the stronger claim: nothing host-side crosses the
 barrier, by construction rather than by configuration.
-
-**`[security].strip_setuid = false`** — the generated Dockerfile strips setuid
-bits filesystem-wide at the end of the build, *including* the `sudo` it
-installed a few layers earlier for `guest_root = "allow"`. With the default in
-place the box has a `sudo` that is installed, on `PATH`, and inert, so nothing
-inside the box can reach root and nothing can start the nested engine. This is
-the setting people miss; the doctor names it.
 
 **`[network].mode = "open"`** — this one is not about privilege. A nested box
 in proxy mode runs its own squid, and squid has to resolve the hosts it is
@@ -234,15 +246,15 @@ Where that leaves the vm tier:
 ## Maintenance
 
 The image is not rebuilt for you, and it cannot rebuild itself — `make
-dev-image` runs on the host. After editing `dev/Dockerfile` or anything under
-`dev/rootfs/`:
+dev-image` runs on the host. After editing `agentbox.dockerfile` or anything under
+`.agentbox/rootfs/`:
 
 ```console
 $ make dev-image
 $ agentbox --rebuild --recreate up
 ```
 
-The tag in `[image].base` does not change when the image contents do, so the
+The tag in `[image].ref` does not change when the image contents do, so the
 feature digest does not either: `--rebuild` is what makes the new base take
 effect, and `--recreate` is what replaces a box already built on the old one.
 

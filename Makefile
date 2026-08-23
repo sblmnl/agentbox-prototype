@@ -2,7 +2,7 @@ GO      ?= go
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 PREFIX  ?= /usr/local
 
-# The development rig (dev/README.md): a base image carrying a container
+# The development rig (.agentbox/README.md): a base image carrying a container
 # engine and a Kata runtime, so a box built on it can create nested boxes.
 DEV_IMAGE    ?= agentbox-devbase:1
 KATA_VERSION ?= 4.1.0
@@ -44,9 +44,12 @@ man-lint:
 # contents do: a rebuild needs `agentbox --rebuild --recreate` to take effect
 # on an existing box.
 dev-image:
-	docker build -t $(DEV_IMAGE) dev
+	docker build -t $(DEV_IMAGE) -f agentbox.dockerfile \
+	  --build-arg AGENTBOX_UID=$(shell id -u) \
+	  --build-arg AGENTBOX_GID=$(shell id -g) \
+	  --build-arg AGENTBOX_GUEST_ROOT=allow .
 
-# Print the pinned digests for a Kata release, to paste into dev/Dockerfile.
+# Print the pinned digests for a Kata release, to paste into agentbox.dockerfile.
 # GitHub publishes a sha256 for every release asset, which is the authority
 # here: upstream ships no checksum file of its own.
 dev-image-digests:

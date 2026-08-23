@@ -51,7 +51,7 @@ in.
 | Mid-session file masked | No (`view`) | Yes (`filter`) |
 | Nested container engine | Forbidden — equals host root | Permitted, guest-local |
 | Capability restriction | `cap_drop: ALL` | Not applicable |
-| Setuid removal | Yes | Yes (image property) |
+| Setuid removal | In the generated baseline; the image is the project's | Same, `sudo` excepted under `guest_root = "allow"` |
 | Read-only root | Yes | Guest-local, weaker meaning |
 | Resource limits | Host cgroup, agent cannot raise | Guest-visible; a guest-root agent may raise in-guest limits |
 | Egress control | Sidecar proxy, reached by name | Sidecar proxy, reached by pinned IP |
@@ -158,8 +158,55 @@ target, leaving certificate validation end-to-end. Every request, including
 denials, is logged (`agentbox logs --denied`). `deny` entries are evaluated
 first and win.
 
+The allowlist is the project's, written in `[network].allow`. agentbox ships
+no curated bundles: it cannot know what a third-party tool talks to, a list it
+maintained would grant egress nobody wrote down, and the entries that aged
+worst were wildcards — one release shipped `.blob.core.windows.net`, which is
+every Azure storage account in existence, inside a bundle named `nuget`.
+
 Known limitation: an HTTP CONNECT proxy cannot carry SSH. Git operations
 must use HTTPS remotes in `proxy` mode.
+
+### What the allowlist does not do
+
+These are properties of CONNECT-based filtering, not bugs, and they bound what
+the feature is worth. Each was verified against a running box, not reasoned
+about.
+
+**It constrains who, never what.** An allowlist is a blast-radius control, not
+a data-exfiltration control. If `github.com` is allowed, an agent can push your
+tree to a repository it controls, and every byte of that is a permitted
+request. Nothing about the mode changes that: assume anything reachable is a
+place data can go.
+
+**A tunnel to an allowed domain can carry a different name.** squid resolves
+the CONNECT target and then hands over an opaque TLS tunnel; it does not
+inspect SNI, because doing so would mean terminating TLS and breaking
+end-to-end certificate validation. So any hostname served by the same front as
+an allowed domain is reachable: `CONNECT raw.githubusercontent.com:443` with
+SNI and Host set to `gist.githubusercontent.com` gets an answer from the gist
+vhost. Prefer exact hostnames over leading-dot wildcards, and prefer
+infrastructure you control over shared CDNs, but understand that the boundary
+is coarser than the list looks.
+
+**The host is not on the far side of the proxy.** An `--internal` bridge
+removes the route off the bridge, but on engines older than Docker 28 the
+bridge still carries the host's own address on the same segment — so anything
+the host has bound to `0.0.0.0` (a dev server, a local model runner, a
+resolver, an engine socket) answers from inside a proxy-mode box, without
+passing the proxy and without appearing in its log. agentbox now creates the
+bridge with `gateway_mode_ipv4=isolated`, which leaves the host no address on
+it at all; where the engine does not support that, the box is created anyway
+and **warns on every invocation** that the host is reachable. Recreating the
+box on a newer engine closes it.
+
+**Blocked is not blind.** What the box cannot do in `proxy` mode, verified:
+reach an address directly (no route exists — `ENETUNREACH`, not a filtered
+packet), resolve an external name (the embedded resolver cannot reach upstream
+from an internal bridge), reach a raw IP or a non-allowed domain through the
+proxy, spoof the Host header past `dstdomain` matching, or use the sidecar as
+an IP router even with `CAP_NET_ADMIN` inside the guest (nothing NATs the
+guest's source address, so replies never return).
 
 ### How the guest reaches the proxy
 
@@ -194,9 +241,14 @@ confusing failure this tier has.
 
 ## Guest root
 
-Under the `container` tier, guest root is denied by construction: no
-`sudo`, setuid bits stripped, and the backend refuses to build a
-container-tier box that asks for guest root. The reasoning: a
+Under the `container` tier, guest root is denied by construction: the backend
+refuses to build a container-tier box that asks for guest root, drops every
+capability, and sets `no_new_privileges`, so a setuid binary in the image
+cannot raise privilege even if one is there. The image's own half of this —
+no `sudo`, setuid bits stripped — is done by the baseline agentbox generates
+and by the Dockerfile `agentbox init` scaffolds, but the image belongs to the
+project: an image you supply with `[image].ref` or your own Dockerfile carries
+whatever you put in it, and agentbox does not audit it. The reasoning: a
 guest process with `CAP_SYS_ADMIN` could unmount a mask and read through it,
 converting every mask from a boundary into a suggestion — silently, with no
 error and no log line. Agents frequently want root to install packages; the

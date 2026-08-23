@@ -19,10 +19,10 @@ $ agentbox claude
 ```
 
 That resolves the workspace root, merges configuration, selects a backend
-satisfying the project's declared isolation floor, builds an image matching
-the declared toolchains, constructs a masked view of the workspace that
-hides secrets, starts a default-deny egress proxy, and execs the agent with
-the working directory mapped to match your shell's.
+satisfying the project's declared isolation floor, builds the project's box
+image, constructs a masked view of the workspace that hides secrets, starts a
+default-deny egress proxy, and execs the agent with the working directory
+mapped to match your shell's.
 
 **What this buys you:** the blast radius of an agent mistake is reduced to
 one workspace tree and one egress allowlist, both inspectable beforehand
@@ -41,10 +41,11 @@ agentbox makes the confined path the zero-config path:
 
 - **Zero-setup launch.** Works in any directory; a committed `agentbox.toml`
   makes it reproducible for the whole team.
-- **Default-deny egress.** The guest has *no route* to the outside; the only
-  path is a proxy enforcing an auditable allowlist. Curated bundles
-  (`agent:claude-code`, `github`, `npm`, `pypi`, …) cover the endpoints
-  agents actually need; `agentbox logs --denied` shows what was refused.
+- **Default-deny egress you wrote yourself.** The guest has *no route* to the
+  outside; the only path is a proxy enforcing an allowlist. There are no
+  curated bundles: agentbox does not guess which domains a third-party tool
+  needs, so the list is exactly what your `agentbox.toml` says.
+  `agentbox logs --denied` shows what was refused, which is how you build it.
 - **Secret masking, enforced outside the box.** `.agentignore` patterns
   (gitignore syntax, differentially tested against `git check-ignore`) hide
   matched files from the guest — reads return empty, writes never reach the
@@ -56,8 +57,19 @@ agentbox makes the confined path the zero-config path:
 - **Honest about what it guarantees.** `agentbox status` always names the
   backend, isolation tier, egress mode and mask mode in force, and every
   invocation that starts a box prints the same line.
-- **Any agent.** Claude Code is bundled as a first-class citizen, but
-  nothing in the data model is vendor-specific.
+- **Your image, not agentbox's.** `agentbox init` writes an
+  `agentbox.dockerfile` your team owns and edits — the toolchain, the agent,
+  whatever this project actually builds with. agentbox installs none of it:
+  no `[toolchains]`, no `[agents]`, nothing to keep up with and nothing that
+  breaks the day you change base image. Already have an image? Point
+  `[image].ref` at it. With neither, agentbox builds a baseline that has an
+  `agent` user and a shell and stops there.
+- **Nothing assumed.** No defaults layer: every value agentbox acts on is in a
+  file you own, and a required key that is missing is an error naming it rather
+  than a number agentbox picked. `agentbox init` writes a complete config once,
+  and after that the file is the whole story.
+- **Any agent.** Nothing in the data model is vendor-specific: an agent is a
+  command you install in your image and a set of endpoints you allow.
 
 ## Quickstart
 
@@ -65,7 +77,8 @@ agentbox makes the confined path the zero-config path:
 $ git clone https://github.com/sblmnl/agentbox && cd agentbox && sudo make install
 
 $ cd ~/src/myapp
-$ agentbox init                  # scaffold agentbox.toml + .agentignore
+$ agentbox init                  # scaffold agentbox.toml + agentbox.dockerfile + .agentignore
+$ $EDITOR agentbox.dockerfile    # add your toolchain and your agent
 $ agentbox --dry-run             # the full plan: masks, egress, backend
 $ agentbox claude                # run your agent in the box
 ```
@@ -96,22 +109,22 @@ Build steps and runtime setup for each tier are in
 
 ## Configuration
 
-`agentbox.toml` is committed, reviewable, and layered (built-in → user →
-workspace → flags), with `config --origin` attribution and static validation
-— unknown keys and backend-scoped keys in the wrong place are hard errors on
-every machine, not just where they would apply.
+`agentbox.toml` is committed, reviewable, and layered (user → workspace →
+flags), with `config --origin` attribution and static validation — unknown keys
+and backend-scoped keys in the wrong place are hard errors on every machine,
+not just where they would apply. There is no defaults layer beneath those
+three: a required key nobody set is an error listing every key that is missing,
+and `agentbox init` writes a complete file to start from.
 
 ```toml
 version = 1
 
-[toolchains]
-node   = "24"
-python = "3.13"
+[image]
+dockerfile = "agentbox.dockerfile"   # yours; `agentbox init` writes a baseline
 
 [network]
 mode    = "proxy"
-bundles = ["agent:claude-code", "github", "npm", "pypi"]
-allow   = ["registry.internal.example.com"]
+allow   = ["api.anthropic.com", "github.com", "registry.npmjs.org"]
 
 [security]
 min_isolation = "container"
@@ -119,8 +132,30 @@ min_isolation = "container"
 
 Full reference: [docs/configuration.md](docs/configuration.md) /
 `agentbox.toml(5)`. Copy-paste starting points for common stacks (Node,
-Python, Go, .NET, monorepos, air-gapped, VM tier, custom images) are in
+Python, Go, .NET, monorepos, air-gapped, VM tier, prebuilt images) are in
 [docs/configuration-examples.md](docs/configuration-examples.md).
+
+### The image is the project's
+
+There is no list of toolchains or agents agentbox knows how to install. There
+was, and it was a treadmill: every entry assumed a base image, a package
+manager and an upstream layout that the next project or the next release
+changed. What a box contains is a Dockerfile question, so it is answered in a
+Dockerfile:
+
+```console
+$ agentbox init            # writes agentbox.dockerfile: the baseline, annotated
+$ $EDITOR agentbox.dockerfile
+$ agentbox --recreate --rebuild
+```
+
+agentbox builds that file, keyed by its contents — edit it and the next
+invocation rebuilds. Three things are asked of whatever image you point it at:
+an `agent` user at the `AGENTBOX_UID`/`AGENTBOX_GID` build args agentbox
+passes, nothing you need kept under `/home/agent` (a persistent volume shadows
+it), and whatever your agent needs on `PATH`. The scaffolded file states them
+at the top, and `[image].ref` skips the build entirely for an image you
+already publish.
 
 ### A committed config outranks yours, and says so
 
@@ -134,15 +169,15 @@ values, and the file responsible:
 ```console
 $ agentbox
 warning: network.mode: /src/myproject/agentbox.toml lowered this from "proxy"
-  to "open" (the built-in default set "proxy"); the workspace value is in
-  effect -- pass --network to override it
+  to "open" (~/.config/agentbox/config.toml set "proxy"); the workspace value
+  is in effect -- pass --network to override it
 agentbox: backend vm (tier vm) | egress open | masking filter, 3 path(s) hidden
 ```
 
 Tightening is silent, because a project asking for a *stronger* box is a
 project config doing its job. The keys ranked this way are
 `security.min_isolation`, `network.mode`, `security.mask_mode`,
-`security.strip_setuid`, `workspace.readonly`, `security.vm.guest_root`,
+`workspace.readonly`, `security.vm.guest_root`,
 `security.vm.nested_docker`, and the container hardening booleans. Egress allowlists are not ranked — a repo
 declaring the registries it needs is the normal case — so read
 `config --origin` if you want to know where a domain came from.
@@ -189,9 +224,10 @@ in [docs/versioning.md](docs/versioning.md).
 | Identity: workspace detection, one box per workspace root | ✅ |
 | Config: 4 layers, `--origin`, static backend-scope validation, loud weakening | ✅ |
 | Isolation floor: exit 69, no downgrade, `--force-isolation` recorded + warned | ✅ |
-| Image: feature digest, generated Dockerfile (uid reclaim, setuid strip, pinned keys) | ✅ |
+| Image: the project's own Dockerfile or `[image].ref`, content-keyed builds | ✅ |
+| Config: no defaults layer; required keys reported together, `init` writes them | ✅ |
 | Masking: shared gitignore matcher, per-box Layer-0 plan, `mask_mode` | ✅ |
-| Network: `off`/`proxy`/`open`, 13 bundles, deny-first, generated squid config | ✅ |
+| Network: `off`/`proxy`/`open`, project-written allowlist, deny-first, generated squid config | ✅ |
 | State: XDG layout, atomic metadata, per-box locking, per-box homes | ✅ |
 | Container backend: Docker + rootless Podman, proxy sidecar, no-gateway network | ✅ |
 | VM backend: Kata via Docker, same sidecar topology, host-side mask view | ✅ |
@@ -203,6 +239,21 @@ in [docs/versioning.md](docs/versioning.md).
 
 Deviations, honestly stated:
 
+- **The egress allowlist constrains who, not what, and its edges are coarse.**
+  A CONNECT proxy hands over an opaque TLS tunnel once the target is allowed,
+  so any hostname sharing a front with an allowed domain is reachable
+  (verified: a tunnel to `raw.githubusercontent.com` carrying SNI for
+  `gist.githubusercontent.com` is answered). And an allowed destination is a
+  place data can go — `github.com` allowed means a repo push is a permitted
+  request. Prefer exact hostnames to wildcards, and read
+  [docs/security.md](docs/security.md#what-the-allowlist-does-not-do).
+- **The host itself is not behind the proxy on older engines.** An `--internal`
+  bridge removes the route out but still carries the host's address, so
+  anything bound to `0.0.0.0` on the host answers from inside a proxy-mode box
+  without passing the proxy (verified with a plain HTTP server). agentbox
+  creates the bridge with `gateway_mode_ipv4=isolated`, which removes the host
+  address entirely; engines older than Docker 28 do not support it, and there
+  the box is created anyway with a warning on every invocation.
 - **The vm tier is Docker + Kata, and only that.** Podman's VM path is
   libkrun, whose crun handler implements no `exec` callback: a box created
   under it comes up and no agentbox command can ever enter it

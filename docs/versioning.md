@@ -25,7 +25,7 @@ configuration*, in these surfaces:
 | **Flags** | Global and per-command flags: their names, arity, and meaning. | flag parser (`cmd/agentbox/main.go`) |
 | **Exit codes** | The numeric value and meaning of each agentbox-owned code (64/69/70/77/78) and the "in-box code passed through verbatim" rule. | `Ex*` consts (`internal/app/app.go`) |
 | **Config schema** | Every `agentbox.toml` key: its path, type, allowed values, backend scope, and the "unknown keys are hard errors" rule. | `schema` map (`internal/config/schema.go`) |
-| **Egress bundles** | Bundle names and the endpoint set each expands to. See [the bundle rule](#egress-bundles-a-special-case). | `Bundles` (`internal/netpol/netpol.go`) |
+| **Required keys** | The set a config must set. Adding one breaks every existing config. See [the required-key rule](#required-keys-a-special-case). | `requiredKeys` (`internal/config/required.go`) |
 | **Security properties** | Every property in the `agentbox-security(7)` table: isolation floors, universal refusals, masking guarantees, trust. | `docs/security.md`, `docs/man/agentbox-security.7` |
 | **stdout/stderr split** | Diagnostics go to stderr; stdout belongs to the in-box command. | architecture invariant |
 | **On-disk state layout** | The XDG layout and the `BoxMeta` metadata schema, so an upgraded agentbox reads boxes an older one created. | `internal/state` |
@@ -34,7 +34,7 @@ configuration*, in these surfaces:
 ### Not part of the contract (may change in any release)
 
 - Anything under `internal/` as a **Go API** — there is none to import.
-- The **exact text** of generated artifacts: the generated Dockerfile, the
+- The **exact text** of generated artifacts: the scaffolded Dockerfile, the
   generated squid config, log phrasing, diagnostic wording. Their *effect*
   is contracted (a masked file is unreadable; denied egress is denied);
   their bytes are not. The image **feature digest** is *expected* to change
@@ -51,8 +51,7 @@ configuration*, in these surfaces:
 - **MINOR** — backward-compatible additions: a new subcommand *(see the
   reserved-word caveat — it is additive to agentbox but can shadow an in-box
   command, so it is treated as breaking; prefer names unlikely to collide)*,
-  a new optional config key, a new flag, a new bundle, a new toolchain/agent
-  installer, a widened egress bundle (with the mandatory note below).
+  a new optional config key, a new flag.
 - **PATCH** — bug fixes and doc changes that touch no covered surface.
 
 A **weakening of any enforced property** (masking, egress, isolation floor,
@@ -73,19 +72,20 @@ bump. The interrogation process below **still runs pre-1.0** — breaking
 changes are permitted, but they must be *detected, classified, and
 disclosed*, never silent. Only the required-bump arithmetic differs.
 
-### Egress bundles: a special case
+### Required keys: a special case
 
-Bundles are a security surface, not just an API surface. Regardless of
-SemVer level:
+agentbox ships no defaults, so the required set is a compatibility surface of
+its own:
 
-- **Widening** a bundle (adding endpoints) widens every user's egress the
-  moment they upgrade. It is at least a MINOR change and **must** carry an
-  explicit release-note entry naming the bundle and the added endpoints.
-- **Removing or renaming** a bundle, or **narrowing** it (dropping endpoints
-  a workflow may depend on), is breaking (MAJOR at ≥1.0).
+- **Adding** a required key makes every existing config incomplete on upgrade.
+  It is breaking (MAJOR at ≥1.0) and must carry a release-note entry naming the
+  key and the value to write.
+- **Removing** one is additive, but the key must keep validating for at least
+  one MINOR release or every config that sets it fails as an unknown key.
 
-The interrogation gate enforces both the classification *and* the presence
-of the changelog note for widenings.
+There is deliberately no curated egress list to version. agentbox allows what
+a project's `[network].allow` says and nothing else, so a release can never
+widen anyone's egress.
 
 ### Deprecation policy
 
@@ -132,7 +132,7 @@ surface is machine-readable; a checklist where it is not.
 The table in [The public contract](#the-public-contract-covered-by-semver)
 is not just documentation — every row (except the two human-judgment ones)
 points at an in-code value that can be serialized: the `schema` map, the
-`reserved` set, the `Bundles` registry, the `Ex*`
+`reserved` set, `config.requiredKeys`, the `Ex*`
 consts, and the `BoxMeta` struct. That makes a **contract manifest**
 possible: one canonical JSON document that fully describes the covered
 surfaces at a given commit.
@@ -153,7 +153,7 @@ A single generated `contract.json` capturing, in a stable, sorted form:
     "security.vm.guest_root": { "kind": "string", "enum": ["allow","deny"], "scope": "vm" }
     // ... every key from the schema map
   },
-  "bundles": { "npm": ["registry.npmjs.org"], "github": ["github.com", "..."] },
+  "required_keys": ["box.default_command", "network.mode", "..."],
   "state": { "boxmeta_schema": 1, "layout": ["projects/<key>/boxes/<id>/meta.json", "..."] }
 }
 ```
@@ -168,7 +168,7 @@ subcommand sets are unexported, the cleanest generator is an **in-package
 golden test** (it can read them without exporting anything):
 
 - `internal/contract/contract_test.go` builds the manifest from
-  `config.SchemaSpecs()`, `app.Subcommands()`, `netpol.Bundles`, the `Ex*`
+  `config.SchemaSpecs()`, `app.Subcommands()`, `config.RequiredKeys()`, the `Ex*`
   consts, and `state.BoxMetaSchema`, and writes `testdata/contract.json`
   under `-update`; without `-update` it asserts the committed file matches
   (so an un-regenerated manifest fails CI — the drift is loud).
@@ -178,7 +178,7 @@ golden test** (it can read them without exporting anything):
 
 Helpers to add: `config.SchemaSpecs() map[string]Spec` and
 `app.Subcommands() []string` are thin accessors over values that already
-exist (the `schema` map). `netpol.Bundles` and the
+exist (the `schema` map). `config.RequiredKeys()` and the
 `Ex*` consts are already exported. The one genuinely new value is an
 explicit `state.BoxMetaSchema` version integer stamped into `BoxMeta` — the
 struct exists but is not yet versioned, and versioning it is worth doing on
@@ -216,11 +216,11 @@ proposed bump is too small, e.g.:
 ```
 contract-check: FAIL
   config key removed: [resources.pids]           -> requires MAJOR
-  bundle widened: npm (+registry.npmjs.example)  -> requires release note (missing)
+  required key added: network.retry_budget  -> breaking; requires release note (missing)
   proposed: v0.2.1 (PATCH)  minimum: v0.3.0
 ```
 
-For bundle widenings it additionally greps the diff hunk for a matching
+For a newly required key it additionally greps the diff hunk for a matching
 release-note entry and fails if absent — enforcing the egress-disclosure
 rule mechanically.
 

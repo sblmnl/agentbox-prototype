@@ -42,7 +42,7 @@ if [ "${AGENTBOX_DEV_RIG:-}" = 1 ] || [ -d /opt/kata ]; then
   ok "running in a box built on the agentbox dev base image"
 else
   fail "this is not the dev rig image"
-  note "the repository's agentbox.toml selects it as [image].base; build the"
+  note "the repository's agentbox.toml selects it as [image].ref; build the"
   note "base on the host with \`make dev-image\`, then: agentbox --recreate up"
 fi
 
@@ -52,9 +52,8 @@ elif sudo -n true 2>/dev/null; then
   ok "sudo works (root is reachable)"
 else
   fail "no route to root in this box"
-  note "the rig needs [security.vm].guest_root = \"allow\" *and*"
-  note "[security].strip_setuid = false -- strip_setuid removes sudo's setuid"
-  note "bit filesystem-wide, which leaves sudo installed and inert."
+  note "the rig needs [security.vm].guest_root = \"allow\" in agentbox.toml;"
+  note "check it has not been trimmed, then: agentbox --recreate --rebuild"
 fi
 
 # CAP_SYS_ADMIN = 21. Without it there is no mount(2), so the Layer 0 mask
@@ -156,7 +155,7 @@ if [ "$kvm_ok" -eq 0 ]; then
   note "requirement than the host having it: this box is itself a Kata guest,"
   note "so it needs nested virtualization on the host AND a guest kernel that"
   note "carries the kvm driver. Kata's stock guest kernel does not."
-  note "The container tier is unaffected; see dev/README.md for the options."
+  note "The container tier is unaffected; see .agentbox/README.md for the options."
   if [ "$REQUIRE_VM" -eq 1 ]; then
     fail "--require-vm: no usable KVM"
   fi
@@ -188,11 +187,13 @@ fi
 
 head_ "repository tooling"
 
-for tool in go git make mandoc jq; do
+for tool in go git make mandoc jq claude; do
   if have "$tool"; then
     ok "$tool"
   else
-    warn "$tool is missing (add it to [image].packages in agentbox.toml)"
+    warn "$tool is missing"
+    note "it comes from agentbox.dockerfile, which is this project's image:"
+    note "\`make dev-image\` on the host, then: agentbox --recreate --rebuild"
   fi
 done
 

@@ -174,6 +174,15 @@ func (c *Ctx) warnDrift(meta *state.BoxMeta, plan *Plan) {
 	if meta.ForceIsolation != "" {
 		fmt.Fprintf(c.Stderr, "warning: this box was created with --force-isolation %s and runs below the project's declared isolation floor\n", meta.ForceIsolation)
 	}
+	if meta.HostGatewayOnBridge && plan.Policy != nil && plan.Policy.Mode != "open" {
+		// The box has no route to the internet, but it does have one to this
+		// machine, and the proxy never sees it. That is a weaker property than
+		// the mode's name promises, so it is said every time rather than once.
+		fmt.Fprintf(c.Stderr, "warning: this box's bridge carries the host's own address: services bound on the\n"+
+			"  host (0.0.0.0) are reachable from inside the box, bypassing the egress proxy and its log.\n"+
+			"  The engine that created it could not make a bridge without one -- Docker 28+ can\n"+
+			"  (gateway_mode_ipv4=isolated). Recreate the box on a newer engine to close it.\n")
+	}
 }
 
 // ensureUp creates backend resources and starts the box.
@@ -204,6 +213,16 @@ func (c *Ctx) ensureUp(meta *state.BoxMeta, plan *Plan) error {
 				return Softwaref("%v", err)
 			}
 		}
+		// CreateNetwork learns whether this engine could keep the host off the
+		// box's bridge. That is a property of the box as built, not of the
+		// config, so it is frozen in metadata here and warned about on every
+		// later invocation from there.
+		if plan.Spec.HostGatewayOnBridge != meta.HostGatewayOnBridge {
+			meta.HostGatewayOnBridge = plan.Spec.HostGatewayOnBridge
+			if err := c.Store.SaveBox(meta); err != nil {
+				return Softwaref("%v", err)
+			}
+		}
 	} else if st.Running {
 		return nil
 	}
@@ -223,9 +242,10 @@ func (c *Ctx) buildImage(be backend.Backend, plan *Plan, noCache bool) error {
 	if err != nil {
 		return err
 	}
-	// uid/gid are passed as build args so a user-supplied [image].dockerfile can
-	// create the agent user at the invoking identity; the generated Dockerfile
-	// bakes the same defaults and is unaffected by passing them again.
+	// uid/gid are passed as build args so the project's [image].dockerfile can
+	// create the agent user at the invoking identity, which is half of the box
+	// image contract. A Dockerfile that ignores them still builds; its box then
+	// runs as whatever uid it baked, against a workspace owned by another.
 	args := map[string]string{
 		"AGENTBOX_UID": strconv.Itoa(os.Getuid()),
 		"AGENTBOX_GID": strconv.Itoa(os.Getgid()),

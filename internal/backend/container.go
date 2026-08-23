@@ -58,9 +58,12 @@ func (c *ContainerBackend) CreateNetwork(spec *BoxSpec) error {
 	if spec.Policy == nil || spec.Policy.Mode != netpol.ModeOpen {
 		args = append(args, "--internal")
 	}
-	if err := c.run(append(args, spec.ResourceName+"-int")...); err != nil {
+	isolated, err := createIsolatedBridge(c.run, args, spec.ResourceName+"-int",
+		spec.Policy == nil || spec.Policy.Mode != netpol.ModeOpen)
+	if err != nil {
 		return err
 	}
+	spec.HostGatewayOnBridge = !isolated
 	if spec.Policy != nil && spec.Policy.Mode == netpol.ModeProxy {
 		return c.run("network", "create", spec.ResourceName+"-egress")
 	}

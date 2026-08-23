@@ -204,8 +204,13 @@ func (v *VMBackend) CreateNetwork(spec *BoxSpec) error {
 			// Only open mode gets a route off the bridge.
 			args = append(args, "--internal")
 		}
-		err = v.run(append(args, spec.ResourceName+"-int")...)
+		var isolated bool
+		isolated, err = createIsolatedBridge(v.run, args, spec.ResourceName+"-int", !openMode)
 		if err == nil {
+			// In isolated mode the gateway address is reserved in IPAM but
+			// assigned to nothing, so pinning the sidecar at .2 below still
+			// holds.
+			spec.HostGatewayOnBridge = !isolated
 			break
 		}
 		if attempt >= 4 {

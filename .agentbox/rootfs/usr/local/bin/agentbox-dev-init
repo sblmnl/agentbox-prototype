@@ -10,7 +10,8 @@
 # middle of unrelated work.
 #
 # This is the base image's ENTRYPOINT, which works because of a gap agentbox
-# leaves open: its generated Dockerfile sets USER, WORKDIR and CMD and *no*
+# leaves open: agentbox sets no ENTRYPOINT on any image, and the box image
+# itself sets USER, WORKDIR and CMD and *no*
 # entrypoint of its own (internal/image/image.go), and it passes `sleep
 # infinity` as the container's command rather than overriding the entrypoint
 # (internal/backend/vm.go). So this script is inherited through the generated

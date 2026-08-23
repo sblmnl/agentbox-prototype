@@ -107,8 +107,11 @@ func (c *Ctx) CmdRun(argv []string, interactiveShell bool) (int, error) {
 	c.touchLastExec(meta)
 
 	if len(argv) == 0 {
+		// `shell` means an interactive shell by definition -- that is what the
+		// subcommand is. A bare `agentbox` runs what the project wrote in
+		// [box].default_command, which is required and validated non-empty.
 		argv = c.Cfg.Config.Box.DefaultCommand
-		if interactiveShell || len(argv) == 0 {
+		if interactiveShell {
 			argv = []string{"bash", "-l"}
 		}
 	}
@@ -147,12 +150,13 @@ func (c *Ctx) CmdRun(argv []string, interactiveShell bool) (int, error) {
 // missingCommandHint explains an in-box command that could not be started.
 //
 // The failure that produces it is the most likely first-run mistake there is:
-// `agentbox claude` in a project whose config allows Claude's *egress*
-// (`[network].bundles = ["agent:claude-code"]`) but never asked for the agent
-// to be installed (`[agents].install = ["claude-code"]`). Those two names are
-// a character apart in the places people copy them from, and the runtime's own
-// answer -- "the file claude was not found", attached to a container id -- says
-// nothing about either.
+// `agentbox claude` in a project whose egress allows the agent's endpoints but
+// whose image never installed it. The runtime's own answer -- "the file claude
+// was not found", attached to a container id -- says nothing about either.
+//
+// The hint names the image the box was built from, because that is the only
+// place the answer can be: agentbox installs nothing into a box on its own
+// account and has no list of tools it knows how to add.
 func (c *Ctx) missingCommandHint(argv []string, engineErr string) string {
 	if len(argv) == 0 {
 		return ""
@@ -166,26 +170,28 @@ func (c *Ctx) missingCommandHint(argv []string, engineErr string) string {
 		return ""
 	}
 	cmd := argv[0]
-	if agent, ok := image.AgentForCommand(cmd); ok {
-		installed := false
-		for _, a := range c.Cfg.Config.Agents.Install {
-			if a == agent {
-				installed = true
-			}
-		}
-		if !installed {
-			return fmt.Sprintf("%q is not installed in this box.\n"+
-				"Add it to the image and rebuild the box:\n\n"+
-				"    [agents]\n    install = [%q]\n\n"+
-				"then run `agentbox --recreate %s`. Note that [network].bundles = [\"agent:%s\"] only\n"+
-				"opens egress to its endpoints; it does not install anything.",
-				cmd, agent, cmd, agent)
-		}
-		return fmt.Sprintf("%q is configured in [agents].install but is not present in the box's image.\n"+
-			"The image predates that setting; rebuild it with `agentbox --recreate --rebuild %s`.", cmd, cmd)
+	msg := fmt.Sprintf("%q is not in this box's image.\n\n", cmd)
+	cfg := c.Cfg.Config
+	switch {
+	case cfg.Image.Ref != "":
+		msg += fmt.Sprintf("The box runs [image].ref = %q, which agentbox uses verbatim.\n"+
+			"Install %s in that image, or point [image].ref at one that has it.", cfg.Image.Ref, cmd)
+	case cfg.Image.Dockerfile != "":
+		msg += fmt.Sprintf("Add it to %s, then `agentbox --recreate --rebuild %s`.",
+			c.relToWorkspace(cfg.Image.Dockerfile), cmd)
 	}
-	return fmt.Sprintf("%q was not found in the box.\n"+
-		"Install it via [image].packages or a [toolchains] entry, then `agentbox --recreate`.", cmd)
+	msg += "\n\nHaving a tool and being allowed to reach its endpoints are separate:\n" +
+		"[network].allow only names who the box may talk to."
+	return msg
+}
+
+// relToWorkspace shortens a path for a message when it sits inside the
+// workspace, which is where a scaffolded agentbox.dockerfile lives.
+func (c *Ctx) relToWorkspace(path string) string {
+	if rel, err := filepath.Rel(c.Workspace, path); err == nil && !strings.HasPrefix(rel, "..") {
+		return rel
+	}
+	return path
 }
 
 func (c *Ctx) recreate(meta *state.BoxMeta, plan *Plan) error {
@@ -355,26 +361,25 @@ func (c *Ctx) CmdBuild(noCache bool) error {
 	return Unavailablef("no available backend can build images on this host")
 }
 
-// WriteBuildContext lays down the Dockerfile under the cache dir and returns
-// the build-context directory. A user-supplied [image].dockerfile is copied in
-// verbatim (its 16-hex content digest names the dir, matching the resolved
-// tag); otherwise agentbox generates the Dockerfile from features. The context
-// contains only the Dockerfile, so a custom Dockerfile must be self-contained
-// (install via RUN rather than COPY host files; use [image].ref for the latter).
+// WriteBuildContext copies the project's [image].dockerfile into the cache dir
+// and returns the build-context directory, named by the file's 16-hex content
+// digest so it matches the resolved tag. The context contains only the
+// Dockerfile, so it must be self-contained: install via RUN rather than COPY
+// from the host, and use [image].ref for an image whose build needs a context.
+//
+// There is nothing to generate here. A project with no [image].dockerfile has
+// either pinned [image].ref, which is never built, or has not said what its
+// box runs, which image.Resolve refused before this was reached.
 func (c *Ctx) WriteBuildContext() (string, error) {
-	cfg := c.Cfg.Config
-	var df []byte
-	var digest string
-	if p := cfg.Image.Dockerfile; p != "" {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return "", Configf("reading [image].dockerfile %q: %v", p, err)
-		}
-		df, digest = data, image.DockerfileDigest(data)
-	} else {
-		df = []byte(image.Dockerfile(cfg, os.Getuid(), os.Getgid()))
-		digest = image.FeaturesFrom(cfg).Digest()
+	p := c.Cfg.Config.Image.Dockerfile
+	if p == "" {
+		return "", Configf("nothing to build: this project pins [image].ref, which agentbox uses verbatim and never builds")
 	}
+	df, err := os.ReadFile(p)
+	if err != nil {
+		return "", Configf("reading [image].dockerfile %q: %v", p, err)
+	}
+	digest := image.DockerfileDigest(df)
 	dir := filepath.Join(state.CacheDir(), "build", digest)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", Softwaref("%v", err)
@@ -440,9 +445,8 @@ func (c *Ctx) CmdLogs(proxy, denied, follow bool) error {
 // CmdVersion prints tool and backend versions.
 func (c *Ctx) CmdVersion() error {
 	info := map[string]any{
-		"agentbox":     ToolVersion,
-		"go_generator": image.GeneratorVersion,
-		"backends":     c.Availabilities(),
+		"agentbox": ToolVersion,
+		"backends": c.Availabilities(),
 	}
 	if c.Opts.JSON {
 		blob, _ := json.MarshalIndent(info, "", "  ")

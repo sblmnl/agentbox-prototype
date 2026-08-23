@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -184,34 +183,29 @@ func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	}
 
 	// Egress policy.
-	pol, err := netpol.Resolve(cfg.Network.Mode, cfg.Network.Bundles, cfg.Network.Allow, cfg.Network.Deny)
+	pol, err := netpol.Resolve(cfg.Network.Mode, cfg.Network.Allow, cfg.Network.Deny)
 	if err != nil {
 		return nil, Configf("%v", err)
 	}
 	pol.Audit = cfg.Network.Audit
 	p.Policy = pol
 
-	// Image.
-	p.Image = image.Resolve(cfg)
+	// Image. A project that names none is an error, not a project agentbox
+	// picks one for.
+	img, err := image.Resolve(cfg)
+	if err != nil {
+		return nil, Configf("%v", err)
+	}
+	p.Image = img
 	p.Warnings = append(p.Warnings, p.Image.Warnings...)
-	p.Warnings = append(p.Warnings, agentBundleWithoutInstall(cfg, p.Image)...)
 
-	// Environment: [variables], telemetry silencing, passthrough,
-	// proxy variables in both casings.
+	// Environment: [variables] and passthrough, plus the proxy variables in
+	// both casings. Nothing is added on the box's behalf -- no telemetry
+	// opt-outs, no tool-specific variables. A variable the box sees is one
+	// this project asked for.
 	env := map[string]string{}
 	for k, v := range cfg.Variables {
 		env[k] = v
-	}
-	includedTelemetry := map[string]bool{}
-	for _, b := range cfg.Network.Bundles {
-		includedTelemetry[b] = true
-	}
-	for agentBundle, vars := range netpol.TelemetryDisableVars {
-		if includedTelemetry[agentBundle] && !includedTelemetry[agentBundle+":telemetry"] {
-			for k, v := range vars {
-				env[k] = v
-			}
-		}
 	}
 	for _, k := range append(append([]string{}, cfg.Passthrough...), c.Opts.EnvPassthrough...) {
 		if v, ok := lookupEnviron(k); ok {
@@ -270,47 +264,6 @@ func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	}
 	p.Spec = spec
 	return p, nil
-}
-
-// agentBundleWithoutInstall catches a half-configured agent: egress opened for
-// a tool that was never installed.
-//
-// The two settings are a character apart in the places people copy them from
-// -- `[network].bundles = ["agent:claude-code"]` and
-// `[agents].install = ["claude-code"]` -- and dropping one while keeping the
-// other produces no failure until the agent is actually run, at which point
-// the runtime reports a missing file against a container id. Catching it while
-// building the plan puts the diagnosis before the symptom.
-//
-// It fires only when agentbox generates the image. A pinned [image].ref or a
-// user's own Dockerfile may perfectly well already contain the agent, and
-// nagging about a correct configuration is how warnings get ignored.
-func agentBundleWithoutInstall(cfg *config.Config, img image.Resolution) []string {
-	if img.Source != "build" {
-		return nil
-	}
-	installed := map[string]bool{}
-	for _, a := range cfg.Agents.Install {
-		installed[a] = true
-	}
-	var out []string
-	for _, b := range cfg.Network.Bundles {
-		name, ok := strings.CutPrefix(b, "agent:")
-		if !ok {
-			continue
-		}
-		// "agent:claude-code:telemetry" is an add-on to the same agent.
-		name, _, _ = strings.Cut(name, ":")
-		if installed[name] {
-			continue
-		}
-		out = append(out, fmt.Sprintf(
-			"[network].bundles allows egress for %q but [agents].install does not include %q, "+
-				"so the agent is not in the image; add it, or drop the bundle if the agent comes from elsewhere",
-			b, name))
-		installed[name] = true // one warning per agent, not per bundle entry
-	}
-	return out
 }
 
 // MaskDigest hashes what is frozen for drift comparison. Under view mode

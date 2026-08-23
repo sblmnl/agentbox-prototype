@@ -7,14 +7,22 @@
 # create *nested* boxes at both tiers and exercise the real code paths rather
 # than their unit-test stand-ins.
 #
-# It is a base, not a replacement: agentbox's generated Dockerfile is still
-# what installs the toolchains, the agent and the `agent` user on top
-# ([image].base composes with the generator, [image].dockerfile would replace
-# it -- see docs/configuration.md). Nothing here belongs in a production box.
+# This is the whole image. agentbox composes nothing on top of what it runs, so
+# everything a box needs is here: the engine and Kata for the nested tiers, the
+# Go toolchain and the agent this repository's own work needs, and the box image
+# contract near the bottom (internal/image/image.go: BoxImageContract).
+#
+# It is named by [image].ref rather than [image].dockerfile, and that is not a
+# style choice: an [image].dockerfile is built with itself as the entire build
+# context, and this file needs a real one to COPY .agentbox/rootfs/ in. So
+# `make dev-image` builds it from the repository root and agentbox uses the tag
+# verbatim -- which is also why `agentbox rm` will never delete it.
+#
+# Nothing here belongs in a production box.
 #
 # The repository's own agentbox.toml selects it, so `make dev-image` is a
 # prerequisite for `agentbox up` in this tree -- nothing publishes the tag.
-# dev/README.md describes what the rig can and cannot reach.
+# .agentbox/README.md describes what the rig can and cannot reach.
 
 ARG BASE_IMAGE=ubuntu:26.04
 FROM ${BASE_IMAGE}
@@ -35,11 +43,12 @@ ARG KATA_SHA256_ARM64=cf036de3d184dc080fe84dfbdbf06cd6811386224ff8c6aaee3b5d7327
 ENV DEBIAN_FRONTEND=noninteractive
 
 # docker.io, not Docker CE: the distro package needs no third-party apt repo
-# and no new trust anchor, which is the call the generated Dockerfile already
-# makes for the .NET SDK. The rest is either something dockerd needs in order
+# and no new trust anchor. The rest is either something dockerd needs in order
 # to run nested (iptables, kmod, e2fsprogs for the loop-backed image store,
 # fuse3, dumb-init as the pid-namespace reaper, util-linux for unshare) or
-# something this repository's own `make` targets need.
+# something this repository's own `make` targets need. gnupg is here for the
+# one trust anchor this image does add: the agent's apt key, below, whose
+# fingerprint is asserted before anything is installed from it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
@@ -48,6 +57,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       e2fsprogs \
       fuse3 \
       git \
+      gnupg \
       iproute2 \
       iptables \
       jq \
@@ -132,6 +142,53 @@ RUN set -eu; \
         > /etc/kata-containers/AGENTBOX-ANNOTATIONS-UNAVAILABLE; \
     fi
 
+# The Go toolchain: this repository is one Go binary, and `make all` is the
+# documented pre-PR gate, so a box that cannot build it cannot test anything.
+#
+# The digests are dl.google.com's published sha256 for the two archives, pinned
+# here rather than fetched next to the tarball -- a checksum served from the
+# same host as the file it covers proves the transfer, not the artifact. Bump
+# the version and both digests together; go.mod is what decides which version
+# has to be here.
+ARG GO_VERSION=1.26.5
+ARG GO_SHA256_AMD64=5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053
+ARG GO_SHA256_ARM64=fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) want="$GO_SHA256_AMD64";; \
+      arm64) want="$GO_SHA256_ARM64";; \
+      *) echo "agentbox dev image: no pinned go digest for architecture $arch" >&2; exit 1;; \
+    esac; \
+    curl -fsSL "https://dl.google.com/go/go${GO_VERSION}.linux-${arch}.tar.gz" -o /tmp/go.tgz; \
+    echo "$want  /tmp/go.tgz" | sha256sum -c -; \
+    tar -C /usr/local -xzf /tmp/go.tgz; \
+    rm -f /tmp/go.tgz; \
+    /usr/local/go/bin/go version
+ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local
+
+# The agent. agentbox installs no agent into any box -- the box's image is the
+# project's to compose -- so the rig's own agent is installed here, the same
+# way a team would install theirs.
+#
+# The apt key's fingerprint is asserted before the repo is trusted: fetching a
+# key over TLS and immediately signing with it is not verification. The suite
+# is "stable", which trails "latest" by about a week.
+ARG CLAUDE_CODE_KEY_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
+ARG CLAUDE_CODE_SUITE=stable
+RUN set -eu; \
+    install -d -m 0755 /etc/apt/keyrings; \
+    curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o /etc/apt/keyrings/claude-code.asc; \
+    actual=$(gpg --show-keys --with-fingerprint --with-colons /etc/apt/keyrings/claude-code.asc | awk -F: '/^fpr/{print $10; exit}'); \
+    [ "$actual" = "$CLAUDE_CODE_KEY_FPR" ] || { echo "claude-code key fingerprint mismatch: $actual" >&2; exit 1; }; \
+    echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/${CLAUDE_CODE_SUITE} ${CLAUDE_CODE_SUITE} main" \
+      > /etc/apt/sources.list.d/claude-code.list; \
+    apt-get update && apt-get install -y --no-install-recommends claude-code && rm -rf /var/lib/apt/lists/*
+# A self-updater under a read-only root is a confusing crash, not an update.
+ENV CLAUDE_CODE_DISABLE_AUTOUPDATER=1 \
+    DISABLE_AUTOUPDATER=1 \
+    DO_NOT_TRACK=1
+
 # Everything this image adds to the filesystem lives under rootfs/, laid out at
 # the path it lands on. Nothing here enumerates a filename: a new script is a
 # new file in rootfs/usr/local/bin/ and nothing else to remember. The previous
@@ -149,23 +206,68 @@ RUN set -eu; \
 # deliberately no `# syntax=` line pinning a frontend: that would pull an image
 # from Docker Hub at build time, and this file goes out of its way not to add
 # trust anchors (see the Kata digests above).
-COPY --chmod=0755 rootfs/usr/local/bin/ /usr/local/bin/
+COPY --chmod=0755 .agentbox/rootfs/usr/local/bin/ /usr/local/bin/
 
 # sudo itself is installed by agentbox's generated layer when
 # [security.vm].guest_root is "allow" -- it is the only way an agent inside the
 # box reaches root. This is just the environment carry-over; the file explains
 # why it is needed.
-COPY --chmod=0440 rootfs/etc/sudoers.d/ /etc/sudoers.d/
+COPY --chmod=0440 .agentbox/rootfs/etc/sudoers.d/ /etc/sudoers.d/
+
+# The box image contract. agentbox composes nothing on top of this image -- it
+# runs what [image].ref names, verbatim -- so the things it needs of any image
+# are done here, exactly as they are in the agentbox.dockerfile `agentbox init`
+# writes for an ordinary project. See internal/image/image.go: BoxImageContract.
+#
+# `make dev-image` passes AGENTBOX_UID, AGENTBOX_GID and AGENTBOX_GUEST_ROOT,
+# which is what a project building its own image with [image].ref has to do:
+# with the defaults below the box would run as the wrong uid and have no sudo,
+# and the rig needs both.
+ARG AGENTBOX_UID=1000
+ARG AGENTBOX_GID=1000
+ARG AGENTBOX_GUEST_ROOT=deny
+
+RUN set -eu; \
+    existing=$(getent passwd "$AGENTBOX_UID" | cut -d: -f1 || true); \
+    if [ -n "$existing" ] && [ "$existing" != agent ]; then userdel -r "$existing" 2>/dev/null || userdel "$existing"; fi; \
+    getent group "$AGENTBOX_GID" >/dev/null || groupadd -g "$AGENTBOX_GID" agent; \
+    useradd -m -u "$AGENTBOX_UID" -g "$AGENTBOX_GID" -s /bin/bash agent
+
+RUN set -eu; \
+    if [ "$AGENTBOX_GUEST_ROOT" = allow ]; then \
+      apt-get update && apt-get install -y --no-install-recommends sudo && rm -rf /var/lib/apt/lists/*; \
+      echo 'agent ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/agent; \
+    else \
+      apt-get purge -y sudo 2>/dev/null || true; \
+    fi
+
+RUN git config --system --add safe.directory '*'
+
+# Setuid strip, last, with sudo's bit restored where guest root was asked for:
+# a stripped sudo is installed, on PATH and inert, and this rig cannot start its
+# nested engine without one. The build proves it works rather than assuming it.
+RUN set -eu; \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true; \
+    if [ "$AGENTBOX_GUEST_ROOT" = allow ]; then \
+      bin=$(readlink -f "$(command -v sudo)"); \
+      chown root:root "$bin"; chmod u+s "$bin"; \
+      su agent -s /bin/sh -c 'sudo -n true' \
+        || { echo "agentbox dev image: sudo does not work after the setuid strip" >&2; exit 1; }; \
+    fi
 
 # Marks a box as this rig, for the scripts and for anyone reading `env`.
 ENV AGENTBOX_DEV_RIG=1
+
+USER agent
+WORKDIR /home/agent
+CMD ["bash", "-l"]
 
 # The engine comes up with the box, so `agentbox claude` is the whole command
 # and there is no setup step to forget. This works by fitting into a gap
 # agentbox leaves rather than by overriding anything it does:
 #
-#   - the generated Dockerfile sets USER, WORKDIR and CMD, and no ENTRYPOINT
-#     (internal/image/image.go), so this one survives being layered over;
+#   - agentbox sets no ENTRYPOINT of its own on any image, so this one is what
+#     runs;
 #   - agentbox passes `sleep infinity` as the container's *command*
 #     (internal/backend/vm.go), so it arrives here as "$@" and is exec'd, which
 #     leaves the box's pid 1 exactly what it was before;

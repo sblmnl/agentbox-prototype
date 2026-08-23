@@ -39,7 +39,7 @@ type keySpec struct {
 }
 
 // schema maps dotted key paths to their spec. A "*" component matches any
-// single key (open key sets: toolchains, variables).
+// single key (the one open key set is [variables]).
 var schema = map[string]keySpec{
 	"version": {kind: kInt},
 
@@ -49,19 +49,11 @@ var schema = map[string]keySpec{
 	"workspace.mount":    {kind: kString},
 	"workspace.readonly": {kind: kBool},
 
-	"toolchains.*": {kind: kString},
-
 	"image.ref":        {kind: kString},
-	"image.base":       {kind: kString},
 	"image.dockerfile": {kind: kString},
-	"image.packages":   {kind: kStringList},
 	"image.build_args": {kind: kStringMap},
 
-	"agents.install": {kind: kStringList},
-	"agents.channel": {kind: kString, enum: []string{"stable", "latest"}},
-
 	"network.mode":                  {kind: kString, enum: []string{"off", "proxy", "open"}},
-	"network.bundles":               {kind: kStringList},
 	"network.allow":                 {kind: kStringList},
 	"network.deny":                  {kind: kStringList},
 	"network.audit":                 {kind: kBool},
@@ -76,7 +68,6 @@ var schema = map[string]keySpec{
 
 	"security.min_isolation": {kind: kString, enum: []string{"container", "vm"}},
 	"security.backend":       {kind: kString, enum: []string{"container", "vm"}},
-	"security.strip_setuid":  {kind: kBool},
 	"security.mask_mode":     {kind: kString, enum: []string{"auto", "view", "filter"}},
 
 	"security.container.read_only_root":    {kind: kBool},
@@ -100,6 +91,38 @@ var schema = map[string]keySpec{
 
 	"variables.*":                 {kind: kString},
 	"variables.passthrough.names": {kind: kStringList},
+}
+
+// removedKeys names the tables and keys agentbox used to own and no longer
+// does, mapped to the one sentence that migrates them.
+//
+// They are hard errors like any other unknown key -- a config asking for a
+// toolchain nobody installs is a box that is missing it -- but a bare "unknown
+// key" would read as a typo, and the fix is not a spelling correction. Each of
+// these was a thing agentbox installed *into* the image, which stopped being
+// agentbox's business the moment the image became the team's: the installers
+// only ever worked on the base images agentbox knew, and a project that
+// changed its base got a silently broken build from a key that still parsed.
+var removedKeys = map[string]string{
+	"toolchains": "agentbox no longer installs language toolchains: install them in your own image. " +
+		"`agentbox init` writes an agentbox.dockerfile you own -- add the toolchain there and set [image].dockerfile, " +
+		"or point [image].ref at an image that already has it",
+	"agents": "agentbox no longer installs agents: install the agent in your own image. " +
+		"`agentbox init` writes an agentbox.dockerfile you own -- add the agent there and set [image].dockerfile, " +
+		"or point [image].ref at an image that already has it. " +
+		"egress for an agent is a separate question: name its endpoints in [network].allow",
+	"security.strip_setuid": "the setuid strip is part of the image, and the image is yours: " +
+		"the agentbox.dockerfile `agentbox init` scaffolds carries the line for you to keep or delete",
+	"network.bundles": "agentbox ships no curated domain sets. A bundle granted egress this project never wrote " +
+		"down, to a list only agentbox could keep current, and the entries that aged worst were wildcards " +
+		"(one release put \".blob.core.windows.net\" -- every Azure storage account there is -- in a bundle " +
+		"named \"nuget\"). List the domains this project actually needs in [network].allow; " +
+		"`agentbox logs --denied` shows what a tool asked for and did not get",
+	"image.base": "agentbox composes no image: there is nothing to layer onto a base. " +
+		"Put the base in the FROM line of the agentbox.dockerfile you own (`agentbox init` writes one), " +
+		"or point [image].ref at an image you built elsewhere",
+	"image.packages": "agentbox composes no image: install packages in your own agentbox.dockerfile " +
+		"(`agentbox init` writes one to start from)",
 }
 
 // scopedLeafOwner maps a bare backend-specific key name to the scoped table
@@ -195,6 +218,12 @@ func (s keySpec) validate(path string, v any) error {
 				return fmt.Errorf("%s: array elements must be strings, got %T", path, el)
 			}
 		}
+		// An empty argv is not a command. It would otherwise pass the
+		// required-key check and leave agentbox with nothing to run and a
+		// default to invent, which is the one thing it does not do.
+		if s.kind == kCommand && len(list) == 0 {
+			return fmt.Errorf("%s: must name a command to run (an empty list leaves agentbox nothing to start)", path)
+		}
 	case kStringMap:
 		m, ok := v.(map[string]any)
 		if !ok {
@@ -239,7 +268,11 @@ func walkTree(tree map[string]any, prefix string, errs *[]error) {
 			continue
 		}
 
-		// Unknown key. Distinguish a scope violation from a typo.
+		// Unknown key. Distinguish a removal and a scope violation from a typo.
+		if why, gone := removedKeys[path]; gone {
+			*errs = append(*errs, fmt.Errorf("%s: removed in this release -- %s", path, why))
+			continue
+		}
 		leaf := k
 		if owner, scoped := scopedLeafOwner[leaf]; scoped {
 			*errs = append(*errs, fmt.Errorf(

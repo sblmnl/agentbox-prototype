@@ -1,8 +1,12 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sblmnl/agentbox/internal/app"
 )
 
 // consumeFlags replays what dispatch does to args: consume the
@@ -87,5 +91,38 @@ func TestRunArgsAreNotRewritten(t *testing.T) {
 				t.Errorf("in-box argv = %v, want %v", rest, c.wantRest)
 			}
 		})
+	}
+}
+
+// The keys removed in the scale-back are a hard error, and the error tells the
+// user to run `agentbox init`. That has to work: init loading the very config
+// it is being run to fix, and failing on it, is a loop with no way out.
+func TestInitRunsWithAnUnloadableWorkspaceConfig(t *testing.T) {
+	ws := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	stale := "version = 1\n[toolchains]\nnode = \"24\"\n"
+	if err := os.WriteFile(filepath.Join(ws, "agentbox.toml"), []byte(stale), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Every other command still refuses: an invalid config is not something to
+	// run an agent under.
+	if _, err := run([]string{"-C", ws, "config"}); err == nil {
+		t.Fatal("a removed key must keep failing for commands other than init")
+	} else if ee, ok := err.(*app.ExitError); !ok || ee.Code != app.ExConfig {
+		t.Fatalf("want exit %d, got %v", app.ExConfig, err)
+	}
+
+	if _, err := run([]string{"-C", ws, "init"}); err != nil {
+		t.Fatalf("init must run so the config can be fixed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, app.DockerfileName)); err != nil {
+		t.Errorf("init wrote no %s: %v", app.DockerfileName, err)
+	}
+	// The stale config is the user's to fix; init must not have touched it.
+	got, err := os.ReadFile(filepath.Join(ws, "agentbox.toml"))
+	if err != nil || string(got) != stale {
+		t.Errorf("init rewrote the workspace config: %q (%v)", got, err)
 	}
 }

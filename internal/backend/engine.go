@@ -142,3 +142,38 @@ func engineBuild(runner func(args ...string) *exec.Cmd, dir, tag string, buildAr
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
 }
+
+// isolatedGatewayOpt asks the engine for a bridge with no host address on it.
+//
+// It closes a hole that `--internal` alone does not. An internal bridge has no
+// route off itself, which is what makes a proxy-mode box fail closed -- but the
+// bridge still carries the *host's* own address on the same segment, and every
+// service the host has bound to 0.0.0.0 answers there. A dev server, a local
+// model runner, a resolver, an unauthenticated engine socket: each is a path
+// out of a box whose egress the proxy is supposed to be the only route for, and
+// none of them appear in its audit log. This was measured, not assumed: a plain
+// HTTP server on the host answered a request from inside a proxy-mode box.
+//
+// Docker 28 added gateway_mode_ipv4, whose "isolated" value creates the bridge
+// with no host address at all. Container-to-container traffic and the engine's
+// embedded DNS still work, so the sidecar topology is unaffected.
+const isolatedGatewayOpt = "com.docker.network.bridge.gateway_mode_ipv4=isolated"
+
+// createIsolatedBridge creates the box bridge, preferring one the host is not
+// on. It reports whether that succeeded.
+//
+// Engines that do not know the option (Docker < 28, Podman) reject the create,
+// so the fallback is a second attempt without it -- and the caller records the
+// difference and warns on every invocation. Failing outright would make
+// agentbox unusable on engines it otherwise supports; falling back quietly
+// would leave a box claiming default-deny egress with the host reachable
+// behind the proxy's back.
+func createIsolatedBridge(run func(args ...string) error, args []string, name string, wantIsolated bool) (isolated bool, err error) {
+	if wantIsolated {
+		withOpt := append(append([]string{}, args...), "--opt", isolatedGatewayOpt, name)
+		if err := run(withOpt...); err == nil {
+			return true, nil
+		}
+	}
+	return false, run(append(append([]string{}, args...), name)...)
+}

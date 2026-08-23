@@ -4,25 +4,64 @@
 reviewable, and statically validated. This document is the full reference;
 `agentbox.toml(5)` is the same material as a man page.
 
+## Nothing is assumed
+
+agentbox has no defaults. There is no compiled-in layer of values it applies
+when a project does not say otherwise: every setting it acts on comes from a
+file you own or a flag you typed, and a required setting that is missing is an
+error naming the key.
+
+That is a deliberate trade of convenience for legibility. A default is a
+decision about someone else's machine — how much memory a box may take, whether
+its root filesystem is writable, what its agent may reach — made by this
+program, invisible in their config, and changeable by a release they did not
+read. `agentbox init` writes a complete `agentbox.toml` once; from then on the
+file is the whole story.
+
+An incomplete configuration exits **78** and lists every missing key at once:
+
+```console
+$ agentbox status
+agentbox: configuration is incomplete: 25 required key(s) are not set in any configuration file
+  agentbox assumes no defaults -- every value it acts on has to be stated in a
+  file you own, so that the config is the whole story.
+
+  missing:
+    box.default_command
+    box.idle_timeout
+    ...
+  fix: `agentbox init` writes a complete agentbox.toml (and the image and mask
+       files that go with it); agentbox.toml(5) documents every key.
+```
+
+Keys whose absence means "nothing" rather than "some value" are not required:
+an absent `[network].allow` is an empty allowlist, an absent `[image].build_args`
+is no build args. An empty set cannot grow behind your back; a default can.
+
+`[image]` is required in a different shape: exactly one of `ref` or
+`dockerfile`, because a box needs an image and agentbox will not choose one.
+
 ## Layers
 
-Four layers, merged lowest to highest:
+Three layers, merged lowest to highest — and every one of them is something you
+wrote:
 
 | # | Layer | Location |
 |---|---|---|
-| 1 | built-in defaults | compiled into the binary |
-| 2 | user | `$XDG_CONFIG_HOME/agentbox/config.toml` (default `~/.config/agentbox/config.toml`) |
-| 3 | workspace | `agentbox.toml` or `.agentbox.toml` in the workspace root |
-| 4 | flags | command line |
+| 1 | user | `$XDG_CONFIG_HOME/agentbox/config.toml` (default `~/.config/agentbox/config.toml`) |
+| 2 | workspace | `agentbox.toml` or `.agentbox.toml` in the workspace root |
+| 3 | flags | command line |
 
 There is deliberately no system layer, no environment-variable layer, and no
 profile layer. Each was one more place a value could come from that nobody
-thought to look at; four layers is the whole story, and
+thought to look at; three layers is the whole story, and
 `agentbox config --origin` attributes every key to the one that set it.
 
+A required key may be satisfied by any of them, including a flag: `--network
+off` supplies `network.mode` for that invocation, because a flag is as explicit
+as a file — someone typed it.
+
 `-c FILE` replaces the workspace layer with a file of your choosing.
-`--no-config` drops layers 2 and 3 entirely, leaving built-in defaults plus
-flags.
 
 ### Merge semantics
 
@@ -30,8 +69,8 @@ Scalars replace. Tables merge key-wise, so a higher layer setting one key
 does not discard its siblings. Arrays **append**, with two escapes:
 
 ```toml
-bundles = ["!reset", "github"]   # discard everything inherited, then add
-bundles = ["!npm"]               # remove an inherited entry
+allow = ["!reset", "github.com"] # discard everything inherited, then add
+allow = ["!registry.npmjs.org"]  # remove an inherited entry
 ```
 
 ### When the workspace layer weakens something
@@ -49,7 +88,6 @@ Ranked keys, loosest value first:
 | `security.min_isolation` | `container` → `vm` |
 | `network.mode` | `open` → `proxy` → `off` |
 | `security.mask_mode` | `view` → `auto` → `filter` |
-| `security.strip_setuid` | `false` → `true` |
 | `workspace.readonly` | `false` → `true` |
 | `security.container.read_only_root` | `false` → `true` |
 | `security.container.no_new_privileges` | `false` → `true` |
@@ -63,9 +101,16 @@ the warning, because a flag is typed by the person at the prompt. Only
 (`--min-isolation`, `--network`); for the rest the warning names no flag,
 because `--config` replaces the whole workspace layer rather than one key.
 
-`network.allow` and `network.bundles` are **not** ranked: declaring the
-registries a project needs is the ordinary case for a project config. Use
-`agentbox config --origin` to see where any domain came from.
+`network.allow` is **not** ranked: declaring the registries a project needs is
+the ordinary case for a project config. Use `agentbox config --origin` to see
+where any domain came from.
+
+Two settings are disclosed on **every** invocation whichever layer set them,
+because their consequences are the least visible from outside the box:
+`security.vm.nested_docker = true` (the box gets every capability inside the
+guest) and a non-empty `security.container.cap_add`. With no defaults layer
+there is no baseline to call them a *reduction* from, so they are simply always
+said out loud.
 
 ## Full schema
 
@@ -83,36 +128,20 @@ idle_timeout    = "30m"
 mount    = "/workspace"          # where the tree appears in the box
 readonly = false
 
-[toolchains]                     # preset toolchains layered onto the base image
-# dotnet = "10"
-# go     = "1.26.5"
-# node   = "24"
-# python = "3.13"
-# rust   = "1.83"
-
-[image]
-# Three ways to choose the image, highest precedence first:
-#   ref        — a prebuilt OCI image, used verbatim; toolchain keys then ignored
-#   dockerfile — a Dockerfile you own, built as-is; toolchain keys then ignored
-#   base       — the base image agentbox layers its user/toolchain/agent steps on
+[image]                          # exactly one of ref or dockerfile is required
+#   ref        — a prebuilt OCI image, used verbatim; agentbox builds nothing
+#   dockerfile — a Dockerfile you own, built as-is; `agentbox init` writes one
 # ref        = "ghcr.io/me/box:2026-06"
-# dockerfile = "Dockerfile"      # relative to this config file's directory
-base         = "ubuntu:26.04"
-packages     = []                # extra apt packages for the generated image
+dockerfile   = "agentbox.dockerfile"  # relative to this config file's directory
 # [image.build_args]             # passed to the build as --build-arg
-
-[agents]
-install = []                     # e.g. ["claude-code"]; baked into the image
-channel = "stable"               # stable | latest
-# `agentbox init` scaffolds install = ["claude-code"]. This and the matching
-# "agent:*" entry in [network].bundles are a pair: one installs the binary,
-# the other opens egress to its endpoints. agentbox warns when they disagree
-# and it is generating the image.
+#
+# There is no [toolchains], no [agents] and no base to layer onto: what a box
+# contains — a language runtime, a package manager, the agent itself — is a
+# Dockerfile question, and the Dockerfile is yours.
 
 [network]
 mode    = "proxy"                # off | proxy | open
-bundles = []                     # curated allowlist groups
-allow   = []                     # extra domains
+allow   = []                     # every domain this box may reach; nothing implied
 deny    = []                     # evaluated first, always wins
 audit   = true
 
@@ -131,7 +160,6 @@ nofile     = 65536
 [security]
 min_isolation = "container"      # container | vm
 # backend     = "container"      # pin a backend; never selected below the floor
-strip_setuid  = true
 mask_mode     = "auto"           # auto | view | filter
 
 # ---- security: container tier ----
@@ -164,24 +192,69 @@ names = []                       # host variables to forward by name
 
 ### Customizing the image
 
+The image a box runs is the project's, not agentbox's. agentbox installs no
+toolchain and no agent: every installer it used to ship assumed a base image,
+a package manager and an upstream layout that the next project or the next
+release changed, and a config key that quietly stopped working is worse than
+no key at all.
+
 Three mutually exclusive strategies, highest precedence first:
 
 1. **`[image].ref`** — a prebuilt OCI image used verbatim. agentbox builds
-   nothing and declared toolchains are ignored (the image must provide
-   them); it warns if you set both. `agentbox rm` never deletes an image you
-   pinned this way — it reclaims only images it built.
-2. **`[image].dockerfile`** — a Dockerfile you own, built as-is. A relative
-   path resolves against the directory of the config file that set it, so a
-   baseline Dockerfile kept beside your user config resolves the same way
-   from every project. The build context contains only the Dockerfile, so it
-   must be self-contained: install via `RUN`, not `COPY` from the host.
-3. **`[image].base` + `[toolchains]` + `[image].packages`** — the default.
-   agentbox generates a Dockerfile from the declared features and tags it by
-   a digest of those features, so identical configuration across projects
-   reuses one image and a change to any feature produces a new tag.
+   nothing and reclaims nothing: `agentbox rm` never deletes an image you
+   pinned this way. It warns if you set both `ref` and `dockerfile`.
+2. **`[image].dockerfile`** — a Dockerfile you own, built as-is, and the
+   ordinary case: `agentbox init` writes `agentbox.dockerfile` and points the
+   scaffolded config at it. The tag is a digest of the file's *contents*, so
+   editing it rebuilds on the next invocation and two projects with identical
+   files share one image. A relative path resolves against the directory of
+   the config file that set it, so a baseline kept beside your user config
+   resolves the same way from every project. The build context contains only
+   the Dockerfile, so it must be self-contained: install via `RUN`, not `COPY`
+   from the host — for a build that needs a context, build the image yourself
+   and name it with `ref`.
+**Neither is an error.** A project that names no image is refused, naming both
+ways to fix it. There is no third strategy and no fallback: agentbox composing
+an image would mean deciding what goes in someone's box, and the last version
+of that decision was a list of toolchain installers that only worked on the
+base images agentbox happened to know.
 
-Toolchain versions install pinned; a value of `"none"` excludes a toolchain
-that a lower layer enabled.
+#### What agentbox asks of an image
+
+Whatever you point it at, three things, and nothing about what language or
+agent is in it:
+
+- **A user named `agent`** at the uid/gid of the `AGENTBOX_UID` and
+  `AGENTBOX_GID` build args, which agentbox passes on every build, with home
+  `/home/agent`. The box runs as that user against a workspace bind-mounted
+  from the host, so a mismatched uid makes the checkout unwritable.
+- **Nothing you need kept under `/home/agent`.** That path is a persistent
+  volume at run time: it outlives the box and shadows whatever the image put
+  there. Install into `/opt` or `/usr/local`.
+- **Whatever the agent needs on `PATH`.** A missing command is reported as
+  such, naming the image the box was built from.
+
+Under the vm tier with `[security.vm].guest_root = "allow"`, agentbox also
+passes `AGENTBOX_GUEST_ROOT=allow`; the scaffolded baseline uses it to decide
+whether `sudo` is installed. An image that ignores the arg simply has whatever
+`sudo` it shipped with.
+
+#### Migrating a config that still has `[toolchains]` or `[agents]`
+
+Both tables are gone, along with `[security].strip_setuid`, and all three are
+hard errors naming what replaces them — a key that parses and installs nothing
+is a box quietly missing its toolchain, which is worse than a refusal.
+
+```console
+$ agentbox init          # writes agentbox.dockerfile even when the config is broken
+$ $EDITOR agentbox.dockerfile
+```
+
+`init` loads no configuration at all, which is why it still runs when yours is
+missing or no longer valid, and it never overwrites a file you already have. Add the toolchain and the agent to the Dockerfile
+it wrote (the [examples](configuration-examples.md) carry recipes for Node,
+Python, Go and .NET), point `[image].dockerfile` at it, and delete the dead
+tables. `agentbox --recreate --rebuild` then replaces the box.
 
 ### `security.min_isolation`
 
@@ -216,6 +289,30 @@ never a silent downgrade to `view`.
 
 Under `proxy`, the guest needs no DNS resolver of its own — the proxy
 resolves on its behalf, which also denies the box a DNS side channel.
+
+### `network.allow`
+
+Every domain the box may reach, and nothing else. There are no curated bundles
+and no implied entries: agentbox does not know what your tools talk to, and a
+list it shipped would grant egress your project never wrote down — the entries
+that aged worst were the wildcards (one release put `.blob.core.windows.net`,
+which is every Azure storage account there is, in a bundle named `nuget`).
+
+The way to build the list is to start empty and read the refusals:
+
+```console
+$ agentbox logs --denied
+1761... 172.20.0.3 TCP_DENIED/403 CONNECT registry.npmjs.org:443
+```
+
+A leading dot matches a domain and its subdomains (`.internal.example`); a bare
+entry matches exactly. Prefer exact names — see
+[security.md](security.md#what-the-allowlist-does-not-do) for why a wildcard on
+shared infrastructure reaches more than it looks like it does. IP literals and
+CIDR ranges are rejected rather than silently ignored.
+
+`deny` is evaluated first and always wins, which is how you carve a hole out of
+a wildcard you cannot avoid.
 
 ### Backend-scoped keys
 

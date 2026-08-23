@@ -222,12 +222,12 @@ in [docs/versioning.md](docs/versioning.md).
 |---|---|
 | CLI contract: dispatch, `--`, sysexits, signal forwarding, verbatim exit codes | ✅ |
 | Identity: workspace detection, one box per workspace root | ✅ |
-| Config: 4 layers, `--origin`, static backend-scope validation, loud weakening | ✅ |
+| Config: 3 layers, `--origin`, static backend-scope validation, loud weakening | ✅ |
 | Isolation floor: exit 69, no downgrade, `--force-isolation` recorded + warned | ✅ |
-| Image: the project's own Dockerfile or `[image].ref`, content-keyed builds | ✅ |
+| Image: the project's own Dockerfile or `[image].ref`, builds keyed on file + build args | ✅ |
 | Config: no defaults layer; required keys reported together, `init` writes them | ✅ |
 | Masking: shared gitignore matcher, per-box Layer-0 plan, `mask_mode` | ✅ |
-| Network: `off`/`proxy`/`open`, project-written allowlist, deny-first, generated squid config | ✅ |
+| Network: `off`/`proxy`/`open`, project-written allowlist, deny-first, CONNECT restricted to 443, generated squid config | ✅ |
 | State: XDG layout, atomic metadata, per-box locking, per-box homes | ✅ |
 | Container backend: Docker + rootless Podman, proxy sidecar, no-gateway network | ✅ |
 | VM backend: Kata via Docker, same sidecar topology, host-side mask view | ✅ |

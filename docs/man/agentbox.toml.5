@@ -8,28 +8,29 @@ agentbox.toml \- agentbox project configuration
 .br
 .B $XDG_CONFIG_HOME/agentbox/config.toml
 .SH DESCRIPTION
-agentbox is configured by TOML files merged in four layers, lowest
-precedence first:
+agentbox is configured by TOML files merged in three layers, lowest
+precedence first \(em and every one of them is written by a person:
 .PP
 .RS
 .IP 1. 4
-Built-in defaults, compiled into the binary.
-.IP 2. 4
 User:
 .BR $XDG_CONFIG_HOME/agentbox/config.toml .
-.IP 3. 4
+.IP 2. 4
 Workspace:
 .B agentbox.toml
 or
 .B .agentbox.toml
 in the workspace root. Having both is an error.
-.IP 4. 4
+.IP 3. 4
 Flags on the command line.
 .RE
 .PP
-There is deliberately no system layer, no environment-variable layer and no
-profile layer: each was one more place a value could come from that nobody
-thought to look at.
+There is deliberately no built-in defaults layer: a value agentbox picked
+would be a value nobody can see in a file, so the keys it would have covered
+are required instead and a missing one is an error naming it. There is no
+system layer, no environment-variable layer and no profile layer either \(em
+each was one more place a value could come from that nobody thought to look
+at.
 .B agentbox config --origin
 attributes every key to the layer that set it.
 .PP
@@ -62,6 +63,9 @@ container, vm
 .TP
 .B network.mode
 open, proxy, off
+.TP
+.B network.audit
+false, true
 .TP
 .B security.mask_mode
 view, auto, filter
@@ -116,7 +120,6 @@ version = 1                      # required; only 1 is supported
 
 [box]
 default_command = ["bash", "-l"]
-idle_timeout    = "30m"
 
 [workspace]
 mount    = "/workspace"
@@ -155,9 +158,9 @@ mask_mode     = "auto"           # auto | view | filter
 read_only_root    = true
 no_new_privileges = true
 cap_drop          = ["ALL"]
-cap_add           = []
+cap_add           = []           # non-empty warns: it weakens the boundary
 userns            = "auto"       # auto | keep-id | host | off
-seccomp           = "default"
+seccomp           = "default"    # default, or a path to a stricter profile
 
 [security.vm]
 guest_root     = "allow"         # allow | deny
@@ -180,28 +183,32 @@ The image a box runs is the project's. agentbox installs no toolchain and no
 agent: an installer it maintained would assume a base image, a package
 manager and an upstream layout that the next project changes.
 .PP
-Three mutually exclusive strategies, highest precedence first.
+Exactly one of two, and naming neither is an error rather than a project
+agentbox picks an image for.
 .B [image].ref
-names a prebuilt image used verbatim; agentbox builds nothing and
-.B [image].packages
-is ignored.
+names a prebuilt image, used verbatim: agentbox never builds it and never
+reclaims it.
 .B [image].dockerfile
 names a Dockerfile the project owns, built as-is \(em what
 .B agentbox init
 scaffolds as
 .BR agentbox.dockerfile .
 A relative path resolves against the directory of the config file that set
-it; the tag is a digest of the file's contents, so editing it rebuilds; and
-the build context holds only the Dockerfile, so it must be self-contained
+it; the build context holds only the Dockerfile, so it must be self-contained
 (install with RUN, not COPY; use
 .B [image].ref
-for an image whose build needs a context). Otherwise agentbox generates its
-baseline from
-.B [image].base
-and
-.BR [image].packages ,
-tagging it by a digest of those features so identical configuration reuses
-one image.
+for an image whose build needs a context).
+.PP
+The tag is a digest of the Dockerfile's contents
+.I and
+of every build argument the build is given \(em
+.BR AGENTBOX_UID ,
+.BR AGENTBOX_GID ,
+.B AGENTBOX_GUEST_ROOT
+and the project's own
+.BR [image].build_args .
+Editing any of them produces a new tag and a rebuild, which is what keeps an
+image built for one tier from being reused under another.
 .PP
 Whatever the image, agentbox requires of it: a user named
 .B agent
@@ -211,10 +218,15 @@ and
 .B AGENTBOX_GID
 build args it passes on every build, with home /home/agent; nothing that must
 survive under /home/agent, which a persistent volume shadows at run time; and
-whatever the agent needs on PATH. Under the vm tier with
-.BR "[security.vm].guest_root = \(dqallow\(dq" ,
-.B AGENTBOX_GUEST_ROOT=allow
-is passed as well.
+whatever the agent needs on PATH.
+.B AGENTBOX_GUEST_ROOT
+is passed on every build too, as
+.B allow
+under the vm tier with
+.BR "[security.vm].guest_root = \(dqallow\(dq"
+and as
+.B deny
+everywhere else.
 .SS security.min_isolation
 The weakest tier the project accepts. If no available backend meets it,
 agentbox exits 69 naming what is missing rather than running somewhere
@@ -248,13 +260,76 @@ DNS resolver of its own, which also denies it a DNS side channel.
 .B open
 grants ordinary network access; the allowlist and audit trail do not apply
 and agentbox warns on every invocation.
+.PP
+An allowed domain is allowed for HTTP and for CONNECT to port 443, and for
+nothing else: the generated proxy configuration carries an explicit
+.BR "http_access deny CONNECT !SSL_ports" .
+Allowing
+.B github.com
+does not permit
+.BR "CONNECT github.com:22" .
+.SS network.audit
+.B true
+writes one line per request, refusals included \(em what
+.B agentbox logs \-\-denied
+reads.
+.B false
+removes the request log from the generated proxy configuration: the allowlist
+is still enforced, but nothing records what the box reached or was refused. It
+is a reduction of an enforced property, so it is warned about on every
+invocation whichever layer asked for it.
 .SS Backend-scoped keys
 Keys under
 .B [security.container]
 and
 .B [security.vm]
 are validated statically on every machine, whether or not that backend is in
-use. Misplacing one is an error naming where it belongs.
+use. Misplacing one is an error naming where it belongs. They reach the engine
+only under the tier that owns them: a container box never reads
+.BR [security.vm] ,
+and a vm box never reads
+.BR [security.container] .
+.SS security.container
+.B read_only_root
+creates the box
+.BR \-\-read\-only ;
+.B no_new_privileges
+passes
+.BR "\-\-security\-opt no\-new\-privileges" ;
+.B cap_drop
+and
+.B cap_add
+become one engine flag per entry, drops first.
+.PP
+.B seccomp
+takes
+.B default
+(the engine's own profile, passing nothing) or a path to a profile the project
+ships, checked for readability before the box is created.
+.B unconfined
+is refused \(em it is a universal refusal in
+.BR agentbox\-security (7),
+because unfiltered syscalls make the rest of this table decorative. The key
+exists to let a project tighten, not to loosen.
+.PP
+.B userns
+is engine-aware.
+.B auto
+maps the invoking user where the engine can:
+.B \-\-userns=keep\-id
+under Podman, nothing under Docker, which does not remap unless its daemon is
+configured to.
+.B keep\-id
+is a Podman feature and is refused by name under Docker rather than dropped,
+because a silently dropped mapping is a workspace the box cannot write to.
+.B host
+passes
+.BR \-\-userns=host ,
+and
+.B off
+leaves the engine default untouched. Under rootless Podman,
+.B auto
+is what makes the bind-mounted workspace writable.
 .PP
 There is no
 .B runtime

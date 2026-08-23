@@ -21,7 +21,6 @@ const testUserConfig = `version = 1
 
 [box]
 default_command = ["bash", "-l"]
-idle_timeout    = "30m"
 
 [workspace]
 mount    = "/workspace"
@@ -979,5 +978,290 @@ func TestHostGatewayOnBridgeWarnsEveryInvocation(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("the host-reachable warning must mention %q; stderr:\n%s", want, got)
 		}
+	}
+}
+
+// --force-isolation never reached an enum check. backend.tierRank returns the
+// vm rank for exactly "vm" and the container rank for everything else, so
+// `--force-isolation VM`, or a typo, silently lowered the floor and froze the
+// misspelling into box metadata. Lowering the floor is the one thing that may
+// never happen quietly.
+func TestForceIsolationIsValidated(t *testing.T) {
+	for _, bad := range []string{"VM", "Vm", "vmm", "kata", "hypervisor", "true"} {
+		opts, _ := testEnv(t, map[string]string{
+			"agentbox.toml": "version = 1\n[security]\nmin_isolation = \"vm\"\n",
+		}, containerOnly())
+		opts.ForceIsolation = bad
+		_, err := Resolve(opts)
+		if err == nil {
+			t.Errorf("--force-isolation %q was accepted", bad)
+			continue
+		}
+		ee, ok := err.(*ExitError)
+		if !ok || ee.Code != ExUsage {
+			t.Errorf("--force-isolation %q: want exit %d, got %v", bad, ExUsage, err)
+		}
+	}
+	for _, good := range []string{"container", "vm"} {
+		opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, bothTiers())
+		opts.ForceIsolation = good
+		if _, err := Resolve(opts); err != nil {
+			t.Errorf("--force-isolation %q was refused: %v", good, err)
+		}
+	}
+}
+
+// Forcing a tier that is at or above the declared floor is not a reduction, so
+// it must not be recorded as one -- the recorded override is warned about on
+// every invocation with a sentence saying the box runs BELOW the floor, which
+// would then be false.
+func TestForceIsolationUpwardIsNotRecordedAsAReduction(t *testing.T) {
+	opts, _ := testEnv(t, map[string]string{
+		"agentbox.toml": "version = 1\n[security]\nmin_isolation = \"container\"\n",
+	}, bothTiers())
+	opts.ForceIsolation = "vm"
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := c.BuildPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Forced != "" {
+		t.Errorf("forcing up to %q was recorded as running below the floor", plan.Forced)
+	}
+	if plan.Backend.Tier != backend.TierVM {
+		t.Errorf("the forced tier was not applied: %v", plan.Backend.Tier)
+	}
+}
+
+// `rm` reclaims only what agentbox built, and BoxMeta.ImageBuilt is what
+// distinguishes the two. recreate() refreshed ImageRef but not ImageBuilt, so
+// a project switching from [image].dockerfile to a pinned [image].ref got its
+// own image deleted by the next `agentbox rm`.
+func TestRecreateRefreshesEveryFrozenField(t *testing.T) {
+	opts, ws := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := c.createBox()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !meta.ImageBuilt {
+		t.Fatal("a [image].dockerfile box must record ImageBuilt")
+	}
+
+	// The project switches to an image it built elsewhere.
+	pinned := "ghcr.io/acme/box:2026-06"
+	if err := os.WriteFile(filepath.Join(ws, "agentbox.toml"),
+		[]byte("version = 1\n[image]\nref = \""+pinned+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts2, _ := opts, ws
+	opts2.Recreate = true
+	c2, err := Resolve(opts2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := c2.BuildPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta2, err := c2.Store.LoadBox(c2.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.recreate(meta2, plan); err != nil {
+		t.Fatal(err)
+	}
+	after, err := c2.Store.LoadBox(c2.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ImageRef != pinned {
+		t.Errorf("ImageRef = %q, want %q", after.ImageRef, pinned)
+	}
+	if after.ImageBuilt {
+		t.Error("ImageBuilt stayed true after switching to a pinned ref; `rm` would delete an image agentbox never built")
+	}
+	if after.MaskMode != plan.MaskMode {
+		t.Errorf("MaskMode = %q, want %q", after.MaskMode, plan.MaskMode)
+	}
+	if after.ConfigDigest != c2.ConfigDigest() {
+		t.Error("ConfigDigest was not refreshed")
+	}
+}
+
+// A box is enacted through the backend it was created on. Re-selecting per
+// invocation built the spec for whatever the host can do today: a container
+// box on a host that later gained a Kata runtime got a vm-tier spec, and
+// ContainerBackend.Create refused it over a change the user never made.
+func TestExistingBoxKeepsItsBackendWhenTheHostGainsATier(t *testing.T) {
+	opts, _ := testEnv(t, map[string]string{
+		// guest_root = "allow" is what the scaffold writes; under the container
+		// tier it must stay off, whatever the vm tier would have done.
+		"agentbox.toml": "version = 1\n[security]\nmin_isolation = \"container\"\n[security.vm]\nguest_root = \"allow\"\n",
+	}, containerOnly())
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.createBox(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The host gains a Kata runtime. Selection would now pick vm.
+	opts.Availabilties = bothTiers()
+	c2, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := c2.BuildPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Backend.Name != "container" {
+		t.Errorf("plan enacts backend %q; the box was created on container", plan.Backend.Name)
+	}
+	if plan.Spec.GuestRoot {
+		t.Error("the spec granted vm-tier guest root to a container-tier box; Create would refuse it")
+	}
+	if plan.MaskMode == "filter" {
+		t.Error("the spec asked for the vm-only filter mask mode on a container box")
+	}
+	// The change is still reported -- it is drift, not a silent pin.
+	if plan.Reselect != "vm" {
+		t.Errorf("Reselect = %q, want %q: the user has to be told a stronger tier is now available", plan.Reselect, "vm")
+	}
+
+	// --recreate is the one case that re-selects, because rebuilding from
+	// current configuration is what it is for.
+	opts.Recreate = true
+	c3, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan3, err := c3.BuildPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan3.Backend.Name != "vm" {
+		t.Errorf("--recreate must re-select; got backend %q", plan3.Backend.Name)
+	}
+}
+
+// Raising the floor above what an existing box was created on is not something
+// to run under quietly.
+func TestExistingBoxBelowARaisedFloorIsRefused(t *testing.T) {
+	opts, ws := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, bothTiers())
+	opts.Backend = "container"
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.createBox(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(ws, "agentbox.toml"),
+		[]byte("version = 1\n[security]\nmin_isolation = \"vm\"\n[image]\ndockerfile = \""+DockerfileName+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts.Backend = ""
+	c2, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c2.BuildPlan()
+	if err == nil {
+		t.Fatal("a box below the floor the project now declares must not be started silently")
+	}
+	ee, ok := err.(*ExitError)
+	if !ok || ee.Code != ExUnavailable {
+		t.Fatalf("want exit %d, got %v", ExUnavailable, err)
+	}
+	if !strings.Contains(ee.Msg, "--recreate") {
+		t.Errorf("the refusal must name the way out: %q", ee.Msg)
+	}
+	// A dry run still answers, because it changes nothing.
+	if _, err := c2.BuildPlanLenient(); err != nil {
+		t.Errorf("--dry-run must still produce a plan: %v", err)
+	}
+}
+
+// --rebuild used to be reachable only when the box did not exist in the
+// runtime, so it was a silent no-op on every existing box: nothing built,
+// nothing printed, exit 0.
+func TestRebuildAppliesToAnExistingBox(t *testing.T) {
+	for _, c := range []struct {
+		name                      string
+		rebuild, localBuild, made bool
+		want                      bool
+	}{
+		{"new box with a dockerfile builds", false, true, false, true},
+		{"new box with a pinned ref does not", false, false, false, false},
+		{"existing box is not rebuilt on its own", false, true, true, false},
+		{"--rebuild on an existing box builds", true, true, true, true},
+		{"--rebuild on a running box builds", true, true, true, true},
+		// Routed to the build, which refuses a pinned ref by name. Doing
+		// nothing quietly is the outcome this exists to prevent.
+		{"--rebuild on a pinned ref reaches the refusal", true, false, true, true},
+	} {
+		if got := shouldBuildImage(c.rebuild, c.localBuild, c.made); got != c.want {
+			t.Errorf("%s: shouldBuildImage(%v, %v, %v) = %v, want %v",
+				c.name, c.rebuild, c.localBuild, c.made, got, c.want)
+		}
+	}
+}
+
+// --recreate is a global flag. `agentbox up --recreate` used to accept it and
+// reuse the stale box -- right after printing a drift warning telling the user
+// to recreate.
+func TestUpHonorsRecreate(t *testing.T) {
+	opts, ws := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.createBox(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := c.Store.LoadBox(c.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Change the configuration, then `up --recreate`.
+	if err := os.WriteFile(filepath.Join(ws, "agentbox.toml"),
+		[]byte("version = 1\n[resources]\nmemory = \"16g\"\n[image]\ndockerfile = \""+DockerfileName+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts.Recreate = true
+	// A runtime binary that does not exist, so ensureUp fails immediately
+	// rather than talking to whatever engine the test machine happens to run.
+	opts.Availabilties = []backend.Availability{
+		{Name: "container", Tier: backend.TierContainer, Available: true, Runtime: "agentbox-no-such-engine"},
+		{Name: "vm", Tier: backend.TierVM, Available: false, Reason: "no /dev/kvm on this host"},
+	}
+	c2, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ensureUp needs an engine and there is none here, so CmdUp fails after
+	// recreate has run. What matters is that recreate ran at all.
+	_ = c2.CmdUp()
+
+	after, err := c2.Store.LoadBox(c2.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ConfigDigest == before.ConfigDigest {
+		t.Error("`up --recreate` left the box on its old configuration")
+	}
+	if after.MemoryLimit != "16g" {
+		t.Errorf("recorded memory = %q, want %q", after.MemoryLimit, "16g")
 	}
 }

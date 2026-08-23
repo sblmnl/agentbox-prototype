@@ -95,7 +95,6 @@ func completeConfig(omit ...string) string {
 	values := map[string]string{
 		"version":                              "1",
 		"box.default_command":                  `["bash", "-l"]`,
-		"box.idle_timeout":                     `"30m"`,
 		"workspace.mount":                      `"/workspace"`,
 		"workspace.readonly":                   "false",
 		"network.mode":                         `"proxy"`,
@@ -552,4 +551,172 @@ func TestParseSize(t *testing.T) {
 			t.Errorf("ParseSize(%q) = %d, %v; want %d", in, got, err, want)
 		}
 	}
+}
+
+// The [variables.passthrough] block is published in the documentation, in the
+// man page and in what `agentbox init` writes. The `variables.*` wildcard used
+// to swallow it and validate the table against a string, so a project copying
+// the documented block could not run agentbox at all -- and
+// variables.passthrough.names, the key it configures, was unreachable.
+func TestVariablesPassthroughIsUsable(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, filepath.Join(ws, "agentbox.toml"), completeConfig()+`
+[image]
+ref = "ghcr.io/me/box:1"
+
+[variables]
+FOO = "bar"
+
+[variables.passthrough]
+names = ["HOME", "SSH_AUTH_SOCK"]
+`)
+	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("the documented [variables.passthrough] block must load: %v", err)
+	}
+	if got := strings.Join(res.Config.Passthrough, ","); got != "HOME,SSH_AUTH_SOCK" {
+		t.Errorf("passthrough names = %q, want %q", got, "HOME,SSH_AUTH_SOCK")
+	}
+	// The open key set still works beside it, and the table is not one of them.
+	if res.Config.Variables["FOO"] != "bar" {
+		t.Errorf("[variables] entries = %v, want FOO=bar", res.Config.Variables)
+	}
+	if _, leaked := res.Config.Variables["passthrough"]; leaked {
+		t.Error("the passthrough table must not become an environment variable")
+	}
+}
+
+// A scalar written where the table belongs would otherwise match the wildcard,
+// validate as a variable, and be dropped by Decode -- a silently ignored key.
+func TestPassthroughScalarIsAnErrorNamingTheTable(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, filepath.Join(ws, "agentbox.toml"),
+		"version = 1\n[variables]\npassthrough = \"HOME\"\n")
+	_, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: t.TempDir()})
+	if err == nil {
+		t.Fatal("a scalar at variables.passthrough must be an error, not a dropped variable")
+	}
+	if !strings.Contains(err.Error(), "names") {
+		t.Errorf("the error must name the fix, got: %v", err)
+	}
+}
+
+// Arrays append, so `config --origin` has to name every layer that put
+// something in. Crediting only the last one told the user a repository granted
+// an allowlist half of which came from their own config -- and the old code
+// did the reverse of that as well, appending a layer that contributed nothing
+// to the chain.
+func TestArrayOriginNamesEveryContributor(t *testing.T) {
+	user := t.TempDir()
+	writeFile(t, filepath.Join(user, "config.toml"), "[network]\nallow = [\"a.example\"]\n")
+	ws := t.TempDir()
+	writeFile(t, filepath.Join(ws, "agentbox.toml"),
+		"version = 1\n[network]\nallow = [\"b.example\"]\n")
+	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(res.Config.Network.Allow, ","); got != "a.example,b.example" {
+		t.Fatalf("merged allow = %q", got)
+	}
+	origin := res.Merged.Origin["network.allow"]
+	if !strings.Contains(origin, LayerUser) {
+		t.Errorf("origin %q hides that the user's own config contributed a.example", origin)
+	}
+	if !strings.Contains(origin, LayerWorkspace) {
+		t.Errorf("origin %q does not name the workspace, which contributed b.example", origin)
+	}
+
+	// A layer that contributes nothing must not be named. Otherwise --origin
+	// claims a repository participated in an allowlist it never touched.
+	ws2 := t.TempDir()
+	writeFile(t, filepath.Join(ws2, "agentbox.toml"),
+		"version = 1\n[network]\nallow = []\n")
+	res2, err := load(t, LoadOptions{WorkspaceRoot: ws2, UserConfigDir: user})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := res2.Merged.Origin["network.allow"]; strings.Contains(o, LayerWorkspace) {
+		t.Errorf("origin %q credits the workspace for an array it left alone", o)
+	}
+
+	// A key only the workspace sets is attributed to the workspace alone.
+	ws3 := t.TempDir()
+	writeFile(t, filepath.Join(ws3, "agentbox.toml"),
+		"version = 1\n[network]\ndeny = [\"bad.example\"]\n")
+	res3, err := load(t, LoadOptions{WorkspaceRoot: ws3, UserConfigDir: user})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := res3.Merged.Origin["network.deny"]; strings.Contains(o, LayerUser) {
+		t.Errorf("origin %q credits the user for an array they never wrote", o)
+	}
+}
+
+// audit = false removes the record of what a box reached and what it was
+// refused. That is a reduction of an enforced property, so it is said out loud
+// on every invocation and ranked as a weakening when a workspace does it.
+func TestAuditOffIsDisclosed(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, filepath.Join(ws, "agentbox.toml"),
+		"version = 1\n[network]\nmode = \"proxy\"\naudit = false\n")
+	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasWarningContaining(res.Warnings, "network.audit = false") {
+		t.Errorf("audit = false was not disclosed: %q", res.Warnings)
+	}
+
+	user := t.TempDir()
+	writeFile(t, filepath.Join(user, "config.toml"), "[network]\naudit = true\n")
+	res2, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasWarningContaining(res2.Warnings, "lowered this from true to false") {
+		t.Errorf("a workspace turning off the user's audit trail must warn: %q", res2.Warnings)
+	}
+}
+
+// An unconfined seccomp profile is a documented universal refusal: it makes
+// the rest of the container tier decorative, so it is an error rather than a
+// warning, whichever layer asked for it. The key still exists so a project can
+// supply a stricter profile of its own.
+func TestUnconfinedSeccompIsRefused(t *testing.T) {
+	for _, layer := range []string{"workspace", "user"} {
+		ws, user := t.TempDir(), t.TempDir()
+		body := "[security.container]\nseccomp = \"unconfined\"\n"
+		if layer == "workspace" {
+			writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n"+body)
+			writeFile(t, filepath.Join(user, "config.toml"), "")
+		} else {
+			writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n")
+			writeFile(t, filepath.Join(user, "config.toml"), body)
+		}
+		_, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
+		if err == nil {
+			t.Errorf("%s layer: an unconfined seccomp profile was accepted", layer)
+			continue
+		}
+		if !strings.Contains(err.Error(), "seccomp") {
+			t.Errorf("%s layer: the refusal must name the key: %v", layer, err)
+		}
+	}
+	// A profile the project ships is not refused: the key exists to tighten.
+	ws := t.TempDir()
+	writeFile(t, filepath.Join(ws, "agentbox.toml"),
+		"version = 1\n[security.container]\nseccomp = \"profiles/box.json\"\n")
+	if _, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: t.TempDir()}); err != nil {
+		t.Errorf("a project-supplied profile path must be accepted: %v", err)
+	}
+}
+
+func hasWarningContaining(warnings []string, want string) bool {
+	for _, w := range warnings {
+		if strings.Contains(w, want) {
+			return true
+		}
+	}
+	return false
 }

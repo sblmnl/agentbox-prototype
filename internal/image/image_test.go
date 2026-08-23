@@ -14,7 +14,7 @@ func cfg() *config.Config { return &config.Config{} }
 func TestRefVerbatim(t *testing.T) {
 	c := cfg()
 	c.Image.Ref = "ghcr.io/me/box:2026-06"
-	res, err := Resolve(c)
+	res, err := Resolve(c, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestRefVerbatim(t *testing.T) {
 // from something agentbox picked. This is the refusal path, so it is asserted
 // on directly.
 func TestNoImageIsAnError(t *testing.T) {
-	_, err := Resolve(cfg())
+	_, err := Resolve(cfg(), nil)
 	if err == nil {
 		t.Fatal("a project with neither [image].ref nor [image].dockerfile must be refused")
 	}
@@ -57,14 +57,14 @@ func TestDockerfileSourceBuildsUserFileByContent(t *testing.T) {
 	}
 	c.Image.Dockerfile = path
 
-	res, err := Resolve(c)
+	res, err := Resolve(c, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Source != "dockerfile" || !res.LocalBuild() {
 		t.Errorf("resolution: %+v", res)
 	}
-	want := "agentbox/box:" + DockerfileDigest([]byte("FROM ubuntu:26.04\n"))
+	want := "agentbox/box:" + BuildDigest([]byte("FROM ubuntu:26.04\n"), nil)
 	if res.Ref != want {
 		t.Errorf("ref = %q, want %q (content-addressed)", res.Ref, want)
 	}
@@ -76,7 +76,7 @@ func TestDockerfileSourceBuildsUserFileByContent(t *testing.T) {
 	if err := os.WriteFile(path, []byte("FROM ubuntu:26.04\nRUN true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res2, err := Resolve(c)
+	res2, err := Resolve(c, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestDockerfileSourceBuildsUserFileByContent(t *testing.T) {
 func TestDockerfileMissingWarnsButStaysStable(t *testing.T) {
 	c := cfg()
 	c.Image.Dockerfile = filepath.Join(t.TempDir(), "nope.dockerfile")
-	res, err := Resolve(c)
+	res, err := Resolve(c, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestDockerfileMissingWarnsButStaysStable(t *testing.T) {
 	if len(res.Warnings) == 0 {
 		t.Error("a missing Dockerfile must warn")
 	}
-	res2, _ := Resolve(c)
+	res2, _ := Resolve(c, nil)
 	if res2.Ref != res.Ref {
 		t.Error("the path-based fallback tag must be stable")
 	}
@@ -108,7 +108,7 @@ func TestRefWinsOverDockerfile(t *testing.T) {
 	c := cfg()
 	c.Image.Ref = "ghcr.io/me/box:1"
 	c.Image.Dockerfile = "/tmp/whatever"
-	res, err := Resolve(c)
+	res, err := Resolve(c, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,4 +225,61 @@ func uncomment(df string) string {
 		out = append(out, strings.TrimPrefix(strings.TrimPrefix(line, "#"), " "))
 	}
 	return strings.Join(out, "\n")
+}
+
+// The tag has to identify the image the build produces, not the file it is
+// produced from. The scaffolded Dockerfile branches on AGENTBOX_GUEST_ROOT to
+// install a setuid sudo with NOPASSWD:ALL, so a tag keyed on contents alone let
+// a box built under the vm tier be reused verbatim under the container tier --
+// where root is explicitly not a boundary -- with no build and no warning.
+func TestBuildArgsChangeTheTag(t *testing.T) {
+	c := cfg()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agentbox.dockerfile")
+	if err := os.WriteFile(path, []byte("FROM ubuntu:26.04\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.Image.Dockerfile = path
+
+	tag := func(args map[string]string) string {
+		res, err := Resolve(c, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Ref
+	}
+
+	deny := tag(map[string]string{"AGENTBOX_UID": "1000", "AGENTBOX_GUEST_ROOT": "deny"})
+	allow := tag(map[string]string{"AGENTBOX_UID": "1000", "AGENTBOX_GUEST_ROOT": "allow"})
+	if deny == allow {
+		t.Error("AGENTBOX_GUEST_ROOT must change the tag: the two builds produce different images")
+	}
+	otherUID := tag(map[string]string{"AGENTBOX_UID": "1001", "AGENTBOX_GUEST_ROOT": "deny"})
+	if otherUID == deny {
+		t.Error("AGENTBOX_UID must change the tag: the uid is baked into the image")
+	}
+	projectArg := tag(map[string]string{"AGENTBOX_UID": "1000", "AGENTBOX_GUEST_ROOT": "deny", "GO_VERSION": "1.26"})
+	if projectArg == deny {
+		t.Error("[image].build_args must change the tag, or an edit to them is silently ignored")
+	}
+	// Same inputs, same tag: the digest is a function of them and nothing else.
+	if tag(map[string]string{"AGENTBOX_UID": "1000", "AGENTBOX_GUEST_ROOT": "deny"}) != deny {
+		t.Error("the tag must be stable for identical inputs")
+	}
+	// A pinned ref is used verbatim whatever the build args are; there is no
+	// build to parameterize.
+	c.Image.Ref = "ghcr.io/me/box:1"
+	if got := tag(map[string]string{"AGENTBOX_GUEST_ROOT": "allow"}); got != "ghcr.io/me/box:1" {
+		t.Errorf("a pinned ref must be used verbatim, got %q", got)
+	}
+}
+
+// Build args are folded into the digest pairwise, so two different sets must
+// not collide by concatenating to the same bytes.
+func TestBuildDigestDoesNotCollideAcrossArgBoundaries(t *testing.T) {
+	a := BuildDigest([]byte("FROM x\n"), map[string]string{"A": "b=c"})
+	b := BuildDigest([]byte("FROM x\n"), map[string]string{"A": "b", "=c": ""})
+	if a == b {
+		t.Error("build-arg boundaries must not be ambiguous in the digest")
+	}
 }

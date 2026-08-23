@@ -85,6 +85,15 @@ unconfined seccomp profile \(em any one of these makes the rest decorative,
 and a mounted runtime socket in particular is equivalent to handing the
 agent root on the host.
 .PP
+Three of the four have no configuration key at all. The fourth does:
+.B [security.container].seccomp
+exists so a project can supply a
+.I stricter
+profile of its own, and
+.B unconfined
+there is a configuration error (exit 78) naming the key, refused again by the
+backend so that no path into box creation reaches the engine with it.
+.PP
 Boxes cannot reach one another, over the network or through shared state:
 each box gets its own network, its own persistent home, and its own mask
 view. Two boxes means two workspace roots, so they do not share a working

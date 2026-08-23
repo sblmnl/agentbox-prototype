@@ -22,13 +22,12 @@ An incomplete configuration exits **78** and lists every missing key at once:
 
 ```console
 $ agentbox status
-agentbox: configuration is incomplete: 25 required key(s) are not set in any configuration file
+agentbox: configuration is incomplete: 26 required key(s) are not set in any configuration file
   agentbox assumes no defaults -- every value it acts on has to be stated in a
   file you own, so that the config is the whole story.
 
   missing:
     box.default_command
-    box.idle_timeout
     ...
   fix: `agentbox init` writes a complete agentbox.toml (and the image and mask
        files that go with it); agentbox.toml(5) documents every key.
@@ -88,6 +87,7 @@ Ranked keys, loosest value first:
 | `security.min_isolation` | `container` → `vm` |
 | `network.mode` | `open` → `proxy` → `off` |
 | `security.mask_mode` | `view` → `auto` → `filter` |
+| `network.audit` | `false` → `true` |
 | `workspace.readonly` | `false` → `true` |
 | `security.container.read_only_root` | `false` → `true` |
 | `security.container.no_new_privileges` | `false` → `true` |
@@ -122,7 +122,6 @@ version = 1                      # required; only 1 is supported
 
 [box]
 default_command = ["bash", "-l"] # what bare `agentbox` runs
-idle_timeout    = "30m"
 
 [workspace]
 mount    = "/workspace"          # where the tree appears in the box
@@ -169,7 +168,7 @@ no_new_privileges = true
 cap_drop          = ["ALL"]
 cap_add           = []           # non-empty warns: it weakens the boundary
 userns            = "auto"       # auto | keep-id | host | off
-seccomp           = "default"
+seccomp           = "default"    # default, or a path to a stricter profile
 
 # ---- security: vm tier ----
 [security.vm]
@@ -314,6 +313,20 @@ CIDR ranges are rejected rather than silently ignored.
 `deny` is evaluated first and always wins, which is how you carve a hole out of
 a wildcard you cannot avoid.
 
+An allowed domain is allowed for HTTP and for `CONNECT` to port 443, and for
+nothing else: the generated proxy configuration carries an explicit
+`http_access deny CONNECT !SSL_ports`. Allowing `github.com` does not permit
+`CONNECT github.com:22`.
+
+### `network.audit`
+
+`true` writes one line per request, refusals included, which is what `agentbox
+logs --denied` reads. `false` removes the request log from the generated proxy
+configuration entirely — the allowlist is still enforced, but there is no
+record of what the box reached or was refused, and `logs --denied` then has
+nothing to show. It is a reduction of an enforced property, so it is warned
+about on every invocation, whichever layer asked for it.
+
 ### Backend-scoped keys
 
 Keys under `[security.container]` and `[security.vm]` are validated
@@ -322,6 +335,34 @@ Putting `cap_drop` under `[security.vm]`, or `nested_docker` under
 `[security.container]`, is an error naming where the key belongs. This is
 deliberate: a config that is only wrong on someone else's laptop is worse
 than one that is wrong everywhere.
+
+They reach the engine only under the tier that owns them — a container box
+never reads `[security.vm]`, and a vm box never reads `[security.container]`.
+
+### `[security.container]`
+
+| Key | Effect |
+|---|---|
+| `read_only_root = true` | the box is created `--read-only`; `false` leaves the image's filesystem writable |
+| `no_new_privileges = true` | `--security-opt no-new-privileges` |
+| `cap_drop = ["ALL"]` | one `--cap-drop` per entry, applied first |
+| `cap_add = []` | one `--cap-add` per entry, applied after the drops; non-empty warns on every invocation |
+| `userns` | see below |
+| `seccomp` | `"default"` uses the engine's own profile and passes nothing; anything else is a path to a profile the project ships, checked for readability before the box is created. `"unconfined"` is [refused](security.md#universal-refusals): unfiltered syscalls make the rest of this table decorative, so the key exists to tighten, not to loosen |
+
+`userns` is engine-aware, because the mapping that matters only exists under
+one of them:
+
+| Value | Docker | Podman |
+|---|---|---|
+| `auto` | nothing (Docker does not remap unless the daemon is configured to) | `--userns=keep-id`, mapping the invoking user |
+| `keep-id` | **error**: Docker has no equivalent, and a silently dropped mapping is an unwritable workspace | `--userns=keep-id` |
+| `host` | `--userns=host` | `--userns=host` |
+| `off` | nothing — the engine default, untouched | nothing |
+
+Under rootless Podman, `auto` (or `keep-id`) is what makes the bind-mounted
+workspace writable from inside the box; `off` there gives a checkout the box
+cannot write to.
 
 ### Mask patterns (`.agentignore`)
 

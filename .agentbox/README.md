@@ -98,8 +98,8 @@ foreground when you want to watch it fail properly.
 
 `make dev-image` runs on the **host**. The engine inside the box builds into
 the *nested* image store, and the box you are sitting in was created by the
-host's engine — so a box cannot rebuild its own base. Edits to `Dockerfile` or
-to anything under `rootfs/` need, from the host:
+host's engine — so a box cannot rebuild its own base. Edits to
+`agentbox.dockerfile` or to anything under `rootfs/` need, from the host:
 
 ```console
 $ make dev-image && agentbox --recreate
@@ -251,12 +251,15 @@ dev-image` runs on the host. After editing `agentbox.dockerfile` or anything und
 
 ```console
 $ make dev-image
-$ agentbox --rebuild --recreate up
+$ agentbox --recreate up
 ```
 
-The tag in `[image].ref` does not change when the image contents do, so the
-feature digest does not either: `--rebuild` is what makes the new base take
-effect, and `--recreate` is what replaces a box already built on the old one.
+The tag in `[image].ref` does not change when the image contents do, so nothing
+about the box's identity notices the new base: `make dev-image` is what makes
+the tag point at it, and `--recreate` is what replaces a box already built on
+the old one. `--rebuild` has no part in this and refuses if you pass it —
+agentbox builds an `[image].dockerfile` and this rig pins a `ref`, which
+agentbox uses verbatim and never builds.
 
 To move to a new Kata release:
 

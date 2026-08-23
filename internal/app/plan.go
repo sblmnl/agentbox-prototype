@@ -22,13 +22,20 @@ import (
 // plan never creates or starts anything, which is what lets --dry-run answer
 // the question honestly: the plan printed is the plan enacted.
 type Plan struct {
-	Key          string                  `json:"key"`
-	ResourceName string                  `json:"resource_name"` // see ResourceNameFor
-	TreeRoot     string                  `json:"tree_root"`
-	Backend      backend.Availability    `json:"backend"`
+	Key          string               `json:"key"`
+	ResourceName string               `json:"resource_name"` // see ResourceNameFor
+	TreeRoot     string               `json:"tree_root"`
+	Backend      backend.Availability `json:"backend"`
+	// Reselect names the backend selection would pick from current
+	// configuration when that is not the one this plan is enacted through --
+	// which is to say, when an existing box was created on another. It is
+	// reported as drift; it never changes the plan, because a box is enacted
+	// through the backend it was created on.
+	Reselect     string                  `json:"reselect,omitempty"`
 	Floor        string                  `json:"isolation_floor"`
 	Forced       string                  `json:"force_isolation,omitempty"`
 	Image        image.Resolution        `json:"image"`
+	BuildArgs    map[string]string       `json:"build_args,omitempty"`
 	MaskMode     string                  `json:"mask_mode"`
 	Masks        *mask.Set               `json:"masks"`
 	Policy       *netpol.Policy          `json:"policy"`
@@ -107,18 +114,51 @@ func (c *Ctx) planFor() (*Plan, error) {
 	return c.BuildPlan()
 }
 
+// recordedBackend returns the availability of the backend this workspace's
+// existing box was created on, if there is one and this invocation is not
+// about to replace it.
+func (c *Ctx) recordedBackend() (backend.Availability, bool) {
+	if c.Opts.Recreate || c.Store == nil || !c.Store.BoxExists(c.Key) {
+		return backend.Availability{}, false
+	}
+	meta, err := c.Store.LoadBox(c.Key)
+	if err != nil {
+		return backend.Availability{}, false
+	}
+	for _, av := range c.Availabilities() {
+		if av.Name == meta.Backend {
+			// Availability is reported whether or not the backend works here;
+			// an unavailable one produces the honest error in activeBackend,
+			// which names the backend and what would restore it.
+			return av, true
+		}
+	}
+	return backend.Availability{
+		Name: meta.Backend, Tier: backend.Tier(meta.Tier),
+		Reason: "this box records a backend this build does not implement",
+	}, true
+}
+
 func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	cfg := c.Cfg.Config
 	p := &Plan{Floor: cfg.Security.MinIsolation}
 
 	// Backend selection.
+	floor := backend.Tier(cfg.Security.MinIsolation)
 	forced := backend.Tier("")
 	if c.Opts.ForceIsolation != "" {
+		// Recorded only where it actually lowers the floor. --force-isolation
+		// vm on a container-floor project raises it, which is not the thing
+		// the recorded override exists to warn about on every invocation, and
+		// saying "this box runs BELOW the declared floor" about it would be
+		// false.
 		forced = backend.Tier(c.Opts.ForceIsolation)
-		p.Forced = c.Opts.ForceIsolation
+		if !backend.Meets(forced, floor) {
+			p.Forced = c.Opts.ForceIsolation
+		}
 	}
 	av, err := backend.Select(backend.SelectionInput{
-		Floor:          backend.Tier(cfg.Security.MinIsolation),
+		Floor:          floor,
 		ForcedTier:     forced,
 		RequestedName:  cfg.Security.Backend,
 		Availabilities: c.Availabilities(),
@@ -132,10 +172,32 @@ func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 			return nil, Unavailablef("%s", nb.Error())
 		}
 		av = backend.Availability{
-			Name: "none", Tier: backend.Tier(cfg.Security.MinIsolation),
+			Name: "none", Tier: floor,
 			Available: false, Reason: nb.Error(),
 		}
 		p.Warnings = append(p.Warnings, "no backend satisfies the isolation floor on this host; the plan below assumes the floor tier ("+nb.Error()+")")
+	}
+
+	// Selection is a creation-time decision, frozen in the box's meta.json:
+	// an existing box is enacted through the backend it was created on, so the
+	// plan -- and every tier-dependent field of the spec built from it -- has
+	// to describe *that* backend rather than the one selection picks today.
+	// Re-selecting on every invocation is how a host that gained a Kata
+	// runtime came to hand the container backend a vm-tier spec, and fail
+	// creating a box over a change the user never made. --recreate is the one
+	// case that re-selects, because rebuilding from current configuration is
+	// exactly what it is for.
+	if pinned, ok := c.recordedBackend(); ok {
+		if pinned.Name != av.Name {
+			p.Reselect = av.Name
+			if !lenient && !backend.Meets(pinned.Tier, floor) && forced == "" {
+				return nil, Unavailablef(
+					"this box was created on backend %q (tier %s), which is below the isolation floor %q this project now declares.\n"+
+						"`agentbox --recreate` rebuilds it on a backend that meets the floor (its persistent home is kept).",
+					pinned.Name, pinned.Tier, floor)
+			}
+		}
+		av = pinned
 	}
 	p.Backend = av
 
@@ -183,16 +245,19 @@ func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	}
 
 	// Egress policy.
-	pol, err := netpol.Resolve(cfg.Network.Mode, cfg.Network.Allow, cfg.Network.Deny)
+	pol, err := netpol.Resolve(cfg.Network.Mode, cfg.Network.Allow, cfg.Network.Deny, cfg.Network.Audit)
 	if err != nil {
 		return nil, Configf("%v", err)
 	}
-	pol.Audit = cfg.Network.Audit
 	p.Policy = pol
 
 	// Image. A project that names none is an error, not a project agentbox
-	// picks one for.
-	img, err := image.Resolve(cfg)
+	// picks one for. The build arguments are resolved first because the tag
+	// is derived from them as well as from the Dockerfile: the same file built
+	// with AGENTBOX_GUEST_ROOT=allow is a different image.
+	guestRoot := av.Tier == backend.TierVM && cfg.Security.VM.GuestRoot == "allow"
+	p.BuildArgs = BuildArgsFor(cfg, guestRoot)
+	img, err := image.Resolve(cfg, p.BuildArgs)
 	if err != nil {
 		return nil, Configf("%v", err)
 	}
@@ -231,16 +296,26 @@ func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 		Pids:         cfg.Resources.Pids,
 		TmpfsSize:    cfg.Resources.TmpfsSize,
 		Nofile:       cfg.Resources.Nofile,
-		GuestRoot:    av.Tier == backend.TierVM && cfg.Security.VM.GuestRoot == "allow",
+		GuestRoot:    guestRoot,
 
 		StateDir: c.Store.BoxDir(c.Key),
 
 		ProxyReadTimeout:    cfg.Network.Proxy.ReadTimeout,
 		ProxyRequestTimeout: cfg.Network.Proxy.RequestTimeout,
 	}
-	if av.Tier == backend.TierVM {
+	// The scoped tables are carried only to the tier that reads them, which is
+	// the config's own scoping expressed in the spec.
+	switch av.Tier {
+	case backend.TierVM:
 		spec.NestedDocker = cfg.Security.VM.NestedDocker
 		spec.MemoryBacking = cfg.Security.VM.MemoryBacking
+	case backend.TierContainer:
+		spec.ReadOnlyRoot = cfg.Security.Container.ReadOnlyRoot
+		spec.NoNewPrivileges = cfg.Security.Container.NoNewPrivileges
+		spec.CapDrop = cfg.Security.Container.CapDrop
+		spec.CapAdd = cfg.Security.Container.CapAdd
+		spec.Userns = cfg.Security.Container.Userns
+		spec.Seccomp = cfg.Security.Container.Seccomp
 	}
 	spec.MaskMode = p.MaskMode
 	spec.MaskSources = p.MaskSources

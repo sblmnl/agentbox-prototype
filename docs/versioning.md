@@ -22,8 +22,8 @@ configuration*, in these surfaces:
 | Surface | What's promised | Canonical source of truth |
 |---|---|---|
 | **Subcommands** | The set of reserved subcommands and what each does. Adding one is breaking — it reinterprets a bare word that previously ran *in the box* as an agentbox command. | `reserved` (`cmd/agentbox/main.go`) |
-| **Flags** | Global and per-command flags: their names, arity, and meaning. | flag parser (`cmd/agentbox/main.go`) |
-| **Exit codes** | The numeric value and meaning of each agentbox-owned code (64/69/70/77/78) and the "in-box code passed through verbatim" rule. | `Ex*` consts (`internal/app/app.go`) |
+| **Flags** | Global and per-command flags: their names, arity, and meaning. Both halves of the command line are closed sets — an unrecognized flag is a usage error, before *and* after the subcommand. | flag parser and `subcommandFlags` (`cmd/agentbox/main.go`) |
+| **Exit codes** | The numeric value and meaning of each agentbox-owned code (64/69/70/78) and the "in-box code passed through verbatim" rule. | `Ex*` consts (`internal/app/app.go`) |
 | **Config schema** | Every `agentbox.toml` key: its path, type, allowed values, backend scope, and the "unknown keys are hard errors" rule. | `schema` map (`internal/config/schema.go`) |
 | **Required keys** | The set a config must set. Adding one breaks every existing config. See [the required-key rule](#required-keys-a-special-case). | `requiredKeys` (`internal/config/required.go`) |
 | **Security properties** | Every property in the `agentbox-security(7)` table: isolation floors, universal refusals, masking guarantees, trust. | `docs/security.md`, `docs/man/agentbox-security.7` |
@@ -144,17 +144,17 @@ A single generated `contract.json` capturing, in a stable, sorted form:
 ```jsonc
 {
   "manifest_version": 1,
-  "subcommands": ["allow", "attach", "backends", "..."],
+  "subcommands": ["build", "config", "down", "..."],
   "flags": { "global": [...], "per_command": { "logs": ["--denied", "..."] } },
   "exit_codes": { "64": "usage", "69": "isolation-floor", "70": "software",
-                  "77": "untrusted-config", "78": "invalid-config" },
+                  "78": "invalid-config" },
   "config_schema": {
-    "network.mode": { "kind": "string", "enum": ["none","proxy","open"], "scope": "neutral" },
+    "network.mode": { "kind": "string", "enum": ["off","proxy","open"], "scope": "neutral" },
     "security.vm.guest_root": { "kind": "string", "enum": ["allow","deny"], "scope": "vm" }
     // ... every key from the schema map
   },
   "required_keys": ["box.default_command", "network.mode", "..."],
-  "state": { "boxmeta_schema": 1, "layout": ["projects/<key>/boxes/<id>/meta.json", "..."] }
+  "state": { "boxmeta_schema": 1, "layout": ["boxes/<key>/meta.json", "..."] }
 }
 ```
 

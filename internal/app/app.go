@@ -194,6 +194,20 @@ func Resolve(opts *Options) (*Ctx, error) {
 		}
 		setPath(flags, "security.min_isolation", opts.MinIsolation)
 	}
+	// --min-isolation reaches the enum through the flags config layer;
+	// --force-isolation does not go through config at all, so its value is
+	// checked here. Unvalidated it ranked as "container" for anything that was
+	// not exactly "vm", which meant `--force-isolation VM` -- or a typo --
+	// silently lowered the floor and froze the misspelling into box metadata.
+	// Lowering the floor is the one thing that may never happen quietly.
+	if opts.ForceIsolation != "" {
+		switch opts.ForceIsolation {
+		case string(backend.TierContainer), string(backend.TierVM):
+		default:
+			return nil, Usagef("--force-isolation expects %q or %q, got %q",
+				backend.TierContainer, backend.TierVM, opts.ForceIsolation)
+		}
+	}
 	if opts.Backend != "" {
 		setPath(flags, "security.backend", opts.Backend)
 	}
@@ -217,6 +231,18 @@ func Resolve(opts *Options) (*Ctx, error) {
 		return nil, asConfigErr(err)
 	}
 
+	if opts.Verbose {
+		// Which files actually participated, in application order. With three
+		// layers and no defaults, "where did this value come from?" is
+		// answerable from the file list plus `config --origin`, and the file
+		// list is the half nothing else prints.
+		if len(res.Files) == 0 {
+			fmt.Fprintln(stderr, "config: no configuration file was read for this workspace")
+		}
+		for i, f := range res.Files {
+			fmt.Fprintf(stderr, "config: layer %d: %s\n", i+1, f)
+		}
+	}
 	for _, w := range res.Warnings {
 		fmt.Fprintln(stderr, "warning: "+w)
 	}

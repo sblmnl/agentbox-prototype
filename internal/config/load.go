@@ -172,6 +172,10 @@ func finish(res *Result) (*Result, error) {
 			fmt.Sprintf("security.container.cap_add is non-empty (%s): added capabilities weaken the container boundary",
 				strings.Join(cfg.Security.Container.CapAdd, ", ")))
 	}
+	if cfg.Network.Mode == "proxy" && !cfg.Network.Audit {
+		res.Warnings = append(res.Warnings,
+			"network.audit = false: the egress proxy keeps no record of what the box reached or was refused, and `agentbox logs --denied` has nothing to show")
+	}
 	res.Warnings = append(res.Warnings, res.Merged.WeakenedByWorkspace()...)
 	return res, nil
 }

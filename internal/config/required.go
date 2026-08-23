@@ -25,9 +25,8 @@ import (
 var requiredKeys = []string{
 	"version",
 
-	// What a bare `agentbox` runs, and when an idle box is reaped.
+	// What a bare `agentbox` runs.
 	"box.default_command",
-	"box.idle_timeout",
 
 	// Where the tree appears in the box, and whether it can be written.
 	"workspace.mount",

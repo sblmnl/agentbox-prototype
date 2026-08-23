@@ -85,6 +85,12 @@ a host PID namespace, a mounted host container-runtime socket, or
 host runtime socket in particular is equivalent to handing the agent root on
 the host.
 
+Three of the four have no key at all — there is nothing in `agentbox.toml`
+that asks for them. The fourth does: `[security.container].seccomp` exists so
+a project can supply a *stricter* profile of its own, and `"unconfined"` there
+is a configuration error (exit 78) naming the key, rejected again by the
+backend so that no path into box creation can reach the engine with it.
+
 Boxes cannot reach one another, over the network or through shared state.
 Each box gets its own network, its own persistent home, and its own mask
 view: four boxes are four independent blast radii, not one shared one.
@@ -164,8 +170,16 @@ maintained would grant egress nobody wrote down, and the entries that aged
 worst were wildcards — one release shipped `.blob.core.windows.net`, which is
 every Azure storage account in existence, inside a bundle named `nuget`.
 
-Known limitation: an HTTP CONNECT proxy cannot carry SSH. Git operations
-must use HTTPS remotes in `proxy` mode.
+An allowed domain is allowed for HTTP and for `CONNECT` to port 443, and for
+nothing else — the generated configuration carries an explicit `http_access
+deny CONNECT !SSL_ports`. This is written out because agentbox replaces
+squid's shipped `squid.conf` in its entirety, so squid's own default of the
+same shape is not in force unless it appears in the generated file. Without
+it, allowing `github.com` for HTTPS would also permit `CONNECT github.com:22`.
+
+Known limitation: an HTTP CONNECT proxy cannot carry SSH, and agentbox does
+not allow the port that would. Git operations must use HTTPS remotes in
+`proxy` mode.
 
 ### What the allowlist does not do
 

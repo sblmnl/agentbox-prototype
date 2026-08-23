@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -47,7 +46,7 @@ func run(args []string) (int, error) {
 		return runFsd(args[1:])
 	}
 
-	opts := &app.Options{Timeout: 120}
+	opts := &app.Options{}
 	var rest []string
 	forced := false // saw "--"
 
@@ -132,12 +131,6 @@ func run(args []string) (int, error) {
 			opts.Quiet = true
 		case "-v", "--verbose":
 			opts.Verbose = true
-		case "--timeout":
-			if v, err = take(); err == nil {
-				if opts.Timeout, err = strconv.Atoi(v); err != nil {
-					err = app.Usagef("--timeout expects seconds, got %q", v)
-				}
-			}
 		case "-h", "--help":
 			usage(os.Stdout)
 			return 0, nil
@@ -243,28 +236,76 @@ func stripFlagTerminator(cmd string, args []string) []string {
 	return args
 }
 
-func dispatch(opts *app.Options, cmd string, args []string) (int, error) {
+// subcommandFlags is the closed set of flags each reserved subcommand accepts
+// after its own name. Anything else in the leading flag run is rejected.
+//
+// The table exists because nothing used to look at what was left over: each
+// case picked the flags it wanted and the rest was dropped in silence.
+// `agentbox rm --keep-images` therefore left --keep-image false and deleted
+// the image the user had just asked to keep, `agentbox logs --deny` printed
+// box logs instead of refusals, and `agentbox build --nocache` built from
+// cache. Flags *before* the subcommand were always rejected by name; this
+// makes both halves of the command line agree, and keeps a flag from being
+// accepted where it means nothing.
+//
+// --json and --root also exist as global flags, and are repeated here for the
+// subcommands they apply to because `agentbox run --root cmd` is how everyone
+// writes it and forwarding it to the guest as an argument is a baffling
+// failure.
+var subcommandFlags = map[string][]string{
+	"run":     {"--root"},
+	"shell":   {"--root"},
+	"up":      {},
+	"down":    {},
+	"status":  {"--json"},
+	"logs":    {"--proxy", "--denied", "-f", "--follow"},
+	"build":   {"--no-cache"},
+	"config":  {"--origin", "--json"},
+	"init":    {},
+	"rm":      {"--keep-image"},
+	"version": {"--json"},
+	"help":    {},
+}
+
+// parseSubcommandFlags consumes a subcommand's own flags and returns what is
+// left for it (a command line for the box, after `run`/`shell`). An
+// unrecognized flag inside the run agentbox interprets is an error, never a
+// silent drop.
+func parseSubcommandFlags(cmd string, args []string) (map[string]bool, []string, error) {
 	scan := flagScanLimit(cmd, args)
-	boolFlag := func(name string) bool {
-		for j := 0; j < scan; j++ {
-			if args[j] == name {
-				args = append(args[:j:j], args[j+1:]...)
-				scan--
+	accepted := map[string]bool{}
+	for _, f := range subcommandFlags[cmd] {
+		accepted[f] = true
+	}
+	seen := map[string]bool{}
+	for _, a := range args[:scan] {
+		if !accepted[a] {
+			return nil, nil, app.Usagef("unknown flag %s for `agentbox %s` (see `agentbox help`)", a, cmd)
+		}
+		seen[a] = true
+	}
+	return seen, stripFlagTerminator(cmd, args[scan:]), nil
+}
+
+func dispatch(opts *app.Options, cmd string, args []string) (int, error) {
+	seen, args, err := parseSubcommandFlags(cmd, args)
+	if err != nil {
+		return 0, err
+	}
+	flag := func(names ...string) bool {
+		for _, n := range names {
+			if seen[n] {
 				return true
 			}
 		}
 		return false
 	}
-	if boolFlag("--json") {
+	if flag("--json") {
 		opts.JSON = true
 	}
-	// --root is accepted after `run`/`shell` as well as before, because
-	// `agentbox run --root cmd` is how everyone writes it and silently
-	// forwarding it to the guest as an argument is a baffling failure.
-	if boolFlag("--root") {
+	if flag("--root") {
 		opts.Root = true
 	}
-	args = stripFlagTerminator(cmd, args)
 
 	if cmd == "help" {
 		usage(os.Stdout)
@@ -306,13 +347,13 @@ func dispatch(opts *app.Options, cmd string, args []string) (int, error) {
 	case "status":
 		cmdErr = c.CmdStatus()
 	case "logs":
-		cmdErr = c.CmdLogs(boolFlag("--proxy"), boolFlag("--denied"), boolFlag("-f") || boolFlag("--follow"))
+		cmdErr = c.CmdLogs(flag("--proxy"), flag("--denied"), flag("-f", "--follow"))
 	case "build":
-		cmdErr = c.CmdBuild(boolFlag("--no-cache"))
+		cmdErr = c.CmdBuild(flag("--no-cache"))
 	case "config":
-		cmdErr = c.CmdConfig(boolFlag("--origin"))
+		cmdErr = c.CmdConfig(flag("--origin"))
 	case "rm":
-		cmdErr = c.CmdRm(boolFlag("--keep-image"))
+		cmdErr = c.CmdRm(flag("--keep-image"))
 	case "version":
 		cmdErr = c.CmdVersion()
 	default:
@@ -371,7 +412,8 @@ Key flags:
   --json          machine-readable output where supported
   -q / -v         quieter / more verbose diagnostics
 
-Configuration layers, lowest first: built-in, user
-($XDG_CONFIG_HOME/agentbox/config.toml), workspace (agentbox.toml), flags.
+Configuration layers, lowest first — and every one of them is something you
+wrote: user ($XDG_CONFIG_HOME/agentbox/config.toml), workspace (agentbox.toml),
+flags. There is no built-in layer: a key nobody set is an error naming it.
 `)
 }

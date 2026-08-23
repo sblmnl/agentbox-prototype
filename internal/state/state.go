@@ -59,7 +59,6 @@ type BoxMeta struct {
 	HostGatewayOnBridge bool      `json:"host_gateway_on_bridge,omitempty"`
 	MemoryLimit         string    `json:"memory_limit"`
 	CreatedAt           time.Time `json:"created_at"`
-	LastExecAt          time.Time `json:"last_exec_at"`
 	// VMTierNoticed records that the one-time notice about auto-selecting the
 	// vm tier has been shown for this workspace.
 	VMTierNoticed bool `json:"vm_tier_noticed,omitempty"`

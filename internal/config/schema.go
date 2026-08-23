@@ -44,7 +44,6 @@ var schema = map[string]keySpec{
 	"version": {kind: kInt},
 
 	"box.default_command": {kind: kCommand},
-	"box.idle_timeout":    {kind: kDuration},
 
 	"workspace.mount":    {kind: kString},
 	"workspace.readonly": {kind: kBool},
@@ -75,7 +74,11 @@ var schema = map[string]keySpec{
 	"security.container.cap_drop":          {kind: kStringList},
 	"security.container.cap_add":           {kind: kStringList},
 	"security.container.userns":            {kind: kString, enum: []string{"auto", "keep-id", "host", "off"}},
-	"security.container.seccomp":           {kind: kString},
+	// Not an enum: "default" and "unconfined" are the two names, and anything
+	// else is a path to a seccomp profile the project ships. The path is
+	// checked for readability where the spec is built, so a typo is an error
+	// naming the file rather than an engine failure at create time.
+	"security.container.seccomp": {kind: kString},
 
 	// The vm tier is Kata via a container engine. There is no hypervisor or
 	// runtime key: offering a choice agentbox cannot honor is how the krun
@@ -93,6 +96,16 @@ var schema = map[string]keySpec{
 	"variables.passthrough.names": {kind: kStringList},
 }
 
+// reservedTables names paths that are tables in the schema but sit inside an
+// open key set, so a scalar written there gets an error saying what the path
+// actually is. Without it, `passthrough = "HOME"` matches the `variables.*`
+// wildcard, validates as a string, and is then dropped by Decode -- a silently
+// ignored key, which is the one thing this schema does not permit.
+var reservedTables = map[string]string{
+	"variables.passthrough": "[variables.passthrough] is a table, not a variable: " +
+		"write `names = [\"HOME\", \"..\"]` under it to forward host variables by name",
+}
+
 // removedKeys names the tables and keys agentbox used to own and no longer
 // does, mapped to the one sentence that migrates them.
 //
@@ -104,6 +117,9 @@ var schema = map[string]keySpec{
 // only ever worked on the base images agentbox knew, and a project that
 // changed its base got a silently broken build from a key that still parsed.
 var removedKeys = map[string]string{
+	"box.idle_timeout": "nothing reaps an idle box, so the key described behavior agentbox does not have. " +
+		"It was required, which made every project state a duration that was then never read. " +
+		"`agentbox down` stops a box and keeps its home; `agentbox rm` discards it entirely",
 	"toolchains": "agentbox no longer installs language toolchains: install them in your own image. " +
 		"`agentbox init` writes an agentbox.dockerfile you own -- add the toolchain there and set [image].dockerfile, " +
 		"or point [image].ref at an image that already has it",
@@ -154,6 +170,14 @@ func KeyScope(path string) Scope {
 func lookupSpec(path string) (keySpec, bool) {
 	if s, ok := schema[path]; ok {
 		return s, true
+	}
+	// A path with schema keys nested under it is a table, never a wildcard
+	// leaf. Without this, `variables.*` swallows `variables.passthrough` and
+	// validates that table against a string -- which made the
+	// [variables.passthrough] block published in the documentation a hard
+	// schema error, and left variables.passthrough.names unreachable.
+	if hasSchemaUnder(path) {
+		return keySpec{}, false
 	}
 	// Wildcard: replace the final component with "*".
 	if i := strings.LastIndex(path, "."); i > 0 {
@@ -268,9 +292,14 @@ func walkTree(tree map[string]any, prefix string, errs *[]error) {
 			continue
 		}
 
-		// Unknown key. Distinguish a removal and a scope violation from a typo.
+		// Unknown key. Distinguish a removal, a reserved table and a scope
+		// violation from a typo.
 		if why, gone := removedKeys[path]; gone {
 			*errs = append(*errs, fmt.Errorf("%s: removed in this release -- %s", path, why))
+			continue
+		}
+		if why, reserved := reservedTables[path]; reserved {
+			*errs = append(*errs, fmt.Errorf("%s: %s", path, why))
 			continue
 		}
 		leaf := k

@@ -58,15 +58,10 @@ func (v *VMBackend) run(args ...string) error {
 	return engineRun(v.EngineBin, v.Runner, args...)
 }
 
-// BuildImage and PullImage never involve the VM runtime: both backends MUST
-// consume the same OCI images, and the runtime converts to a guest
-// rootfs at create time.
+// BuildImage never involves the VM runtime: both backends MUST consume the
+// same OCI images, and the runtime converts to a guest rootfs at create time.
 func (v *VMBackend) BuildImage(dir, tag string, buildArgs map[string]string, noCache bool) error {
 	return engineBuild(v.Runner, dir, tag, buildArgs, noCache)
-}
-
-func (v *VMBackend) PullImage(ref string) error {
-	return v.run("pull", ref)
 }
 
 // PrepareRootfs is a no-op: choosing an OCI-consuming runtime is precisely
@@ -694,16 +689,6 @@ func (v *VMBackend) probeProxyReach(spec *BoxSpec) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-}
-
-// Stop halts the guest and its proxy. Stopping a VM box returns its memory to
-// the host.
-func (v *VMBackend) Stop(name string) error {
-	_ = v.run("stop", "--time", "10", name+"-proxy")
-	err := v.run("stop", "--time", "10", name)
-	// Retract the box's share daemon; a no-op for view-mode boxes.
-	_ = share.Teardown(v.StateRoot, name, v.viewRoot(name))
-	return err
 }
 
 func (v *VMBackend) Remove(name string, keepState bool) error {

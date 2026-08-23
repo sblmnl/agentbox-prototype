@@ -25,14 +25,15 @@ version = 1
 # context, and that file has to COPY .agentbox/rootfs/ in. agentbox uses this
 # tag verbatim and never builds or deletes it.
 #
-# Nothing publishes the tag; `make dev-image` is what makes it exist, and a box
-# built before an edit to agentbox.dockerfile or .agentbox/ needs
-# `--rebuild --recreate` to pick it up.
+# Nothing publishes the tag; `make dev-image` is what makes it exist, and it is
+# also the only rebuild -- `--rebuild` is for a project whose image agentbox
+# builds, and refuses on a pinned ref. A box built before an edit to
+# agentbox.dockerfile or .agentbox/ needs `make dev-image && agentbox --recreate`
+# from the host to pick it up.
 ref = "agentbox-devbase:1"
 
 [box]
 default_command = ["bash", "-l"]
-idle_timeout    = "30m"
 
 [workspace]
 mount    = "/workspace"

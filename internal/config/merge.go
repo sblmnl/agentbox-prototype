@@ -65,14 +65,20 @@ func mergeTables(dst, src map[string]any, prefix, layer string, origin map[strin
 			prev, _ := dst[k].([]any)
 			merged, contributed := mergeArrays(prev, sv)
 			dst[k] = merged
-			if contributed {
+			// Arrays append, so attribution is a chain rather than a winner:
+			// every layer that put something in (or took something out with
+			// "!entry") is named, in application order. Naming only the last
+			// one would credit a repository with an allowlist half of which
+			// came from the user's own config, and `config --origin` is how
+			// "who granted this egress?" gets answered.
+			cur, seen := origin[path]
+			if contributed && seen {
+				origin[path] = cur + "," + layer
+			} else if contributed || !seen {
+				// The first contributor, or a layer that declared the key
+				// empty before anyone had filled it: either way it is the
+				// only attribution there is.
 				origin[path] = layer
-			} else if _, seen := origin[path]; !seen {
-				origin[path] = layer
-			} else {
-				// Array unchanged by this layer; keep prior attribution but
-				// note the append chain.
-				origin[path] = origin[path] + "," + layer
 			}
 		case []map[string]any:
 			// Array of tables ([[workspace.mounts]]): append, no escapes.

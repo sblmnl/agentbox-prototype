@@ -14,6 +14,11 @@ import (
 	"github.com/sblmnl/agentbox/internal/netpol"
 )
 
+// ResourcePrefix is the name prefix agentbox gives every engine resource it
+// creates. Matching on it is what keeps teardown off other people's
+// containers.
+const ResourcePrefix = "agentbox-"
+
 // Tier is the guarantee class a backend provides.
 type Tier string
 
@@ -62,6 +67,18 @@ type BoxSpec struct {
 	Nofile    int
 	GuestRoot bool // vm tier only; container backend rejects true
 
+	// container-tier inputs ([security.container]); the vm backend never
+	// reads them, mirroring the config scoping. They are carried rather than
+	// hardcoded at the call site because a required key the backend ignores is
+	// a config that states a boundary the box does not have -- and the
+	// weakening warnings printed for these keys would then describe nothing.
+	ReadOnlyRoot    bool
+	NoNewPrivileges bool
+	CapDrop         []string
+	CapAdd          []string
+	Userns          string
+	Seccomp         string
+
 	// vm-tier inputs ([security.vm]); the container backend never
 	// reads them, mirroring the config scoping.
 	NestedDocker  bool
@@ -105,14 +122,12 @@ type Backend interface {
 	Tier() Tier
 
 	BuildImage(dockerfileDir, tag string, buildArgs map[string]string, noCache bool) error
-	PullImage(ref string) error
 	PrepareRootfs(spec *BoxSpec) error
 	SetupShare(spec *BoxSpec) error
 	CreateNetwork(spec *BoxSpec) error
 	CreatePersistentState(spec *BoxSpec) error
 	Create(spec *BoxSpec) error
 	Start(spec *BoxSpec) error
-	Stop(name string) error
 	Remove(name string, keepState bool) error
 	Exec(name string, es ExecSpec) (int, error)
 	Inspect(name string) (State, error)

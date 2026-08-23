@@ -42,7 +42,7 @@ func (c *Ctx) CmdStatus() error {
 	if meta.MaskDigest != plan.MaskDigest() {
 		drift = append(drift, "mask set")
 	}
-	if meta.Backend != plan.Backend.Name {
+	if plan.Reselect != "" {
 		drift = append(drift, "backend")
 	}
 

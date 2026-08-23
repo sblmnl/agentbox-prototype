@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sblmnl/agentbox/internal/backend"
+	"github.com/sblmnl/agentbox/internal/config"
 	"github.com/sblmnl/agentbox/internal/state"
 )
 
@@ -113,8 +114,11 @@ func (c *Ctx) writeGeneratedArtifacts(plan *Plan) error {
 		// Both tiers run the same squid sidecar against the same generated
 		// configuration; the tiers differ only in how the box addresses it.
 		cfg := c.Cfg.Config
-		sc := state.GeneratedFileHeader(ToolVersion, "agentbox.toml") +
-			plan.Policy.SquidConfig(3128, cfg.Network.Proxy.ReadTimeout, cfg.Network.Proxy.RequestTimeout)
+		conf, err := plan.Policy.SquidConfig(3128, cfg.Network.Proxy.ReadTimeout, cfg.Network.Proxy.RequestTimeout)
+		if err != nil {
+			return Configf("%v", err)
+		}
+		sc := state.GeneratedFileHeader(ToolVersion, "agentbox.toml") + conf
 		// The path is fixed by BuildPlan; this only fills it in. The sidecar
 		// bind-mounts it read-only, so it must be readable by the sidecar's
 		// unprivileged uid rather than 0600 like the rest of the box state.
@@ -159,8 +163,8 @@ func (c *Ctx) warnDrift(meta *state.BoxMeta, plan *Plan) {
 	if meta.MaskDigest != plan.MaskDigest() {
 		drifted = append(drifted, "mask set")
 	}
-	if meta.Backend != plan.Backend.Name {
-		drifted = append(drifted, fmt.Sprintf("backend (%s -> %s)", meta.Backend, plan.Backend.Name))
+	if plan.Reselect != "" {
+		drifted = append(drifted, fmt.Sprintf("backend (created on %s; %s would be selected now)", meta.Backend, plan.Reselect))
 	}
 	if len(drifted) > 0 {
 		// Naming the remedy is the point. A box is deliberately not rebuilt
@@ -185,6 +189,22 @@ func (c *Ctx) warnDrift(meta *state.BoxMeta, plan *Plan) {
 	}
 }
 
+// shouldBuildImage decides whether ensureUp builds before starting.
+//
+// --rebuild is honored whether or not the box already exists in the runtime.
+// The build used to sit inside the "not created yet" branch, which made
+// `agentbox --rebuild` on any existing box build nothing, print nothing and
+// exit 0 -- while the man page said it rebuilds the image before starting. It
+// happened to work only when paired with --recreate, which removes the
+// container first.
+//
+// A pinned [image].ref is never built by agentbox, so there is nothing to do
+// for a new box; asking for it explicitly is still routed to the build, where
+// it is refused by name rather than ignored.
+func shouldBuildImage(rebuild, localBuild, created bool) bool {
+	return rebuild || (localBuild && !created)
+}
+
 // ensureUp creates backend resources and starts the box.
 func (c *Ctx) ensureUp(meta *state.BoxMeta, plan *Plan) error {
 	be, err := c.activeBackend(meta)
@@ -193,7 +213,22 @@ func (c *Ctx) ensureUp(meta *state.BoxMeta, plan *Plan) error {
 	}
 
 	st, ierr := be.Inspect(plan.ResourceName)
-	if ierr != nil {
+	created := ierr == nil
+
+	if shouldBuildImage(c.Opts.Rebuild, plan.Image.LocalBuild(), created) {
+		if err := c.buildImage(be, plan, false); err != nil {
+			return err
+		}
+		if created {
+			// The guest was made from the old image and keeps running on it:
+			// a container is not re-imaged in place. Saying so is the
+			// difference between a rebuild that took effect and one that sits
+			// unused in the image store.
+			c.Notef("image rebuilt; this box still runs the image it was created from -- `agentbox --recreate` replaces the box with one built from it")
+		}
+	}
+
+	if !created {
 		// Not created yet in the runtime. Regenerate the derived artifacts
 		// first: they are reconstructible by design and the box cannot be
 		// created without them, so rebuilding beats failing on a state
@@ -201,15 +236,18 @@ func (c *Ctx) ensureUp(meta *state.BoxMeta, plan *Plan) error {
 		if err := c.writeGeneratedArtifacts(plan); err != nil {
 			return err
 		}
-		if plan.Image.LocalBuild() || c.Opts.Rebuild {
-			if err := c.buildImage(be, plan, c.Opts.Rebuild); err != nil {
-				return err
-			}
-		}
-		for _, step := range []func(*backend.BoxSpec) error{
-			be.PrepareRootfs, be.SetupShare, be.CreateNetwork, be.CreatePersistentState, be.Create,
+		for _, step := range []struct {
+			name string
+			fn   func(*backend.BoxSpec) error
+		}{
+			{"prepare rootfs", be.PrepareRootfs},
+			{"set up the workspace share", be.SetupShare},
+			{"create networks", be.CreateNetwork},
+			{"create persistent state", be.CreatePersistentState},
+			{"create the box", be.Create},
 		} {
-			if err := step(plan.Spec); err != nil {
+			c.Verbosef("%s", step.name)
+			if err := step.fn(plan.Spec); err != nil {
 				return Softwaref("%v", err)
 			}
 		}
@@ -237,34 +275,46 @@ func (c *Ctx) ensureUp(meta *state.BoxMeta, plan *Plan) error {
 	return nil
 }
 
+// BuildArgsFor is the complete build-argument set for a plan's image build.
+//
+// uid/gid are passed so the project's [image].dockerfile can create the agent
+// user at the invoking identity, which is half of the box image contract. A
+// Dockerfile that ignores them still builds; its box then runs as whatever uid
+// it baked, against a workspace owned by another.
+//
+// AGENTBOX_GUEST_ROOT is always set rather than only when root is granted, so
+// that the two cases are distinguishable in the image tag: the scaffolded
+// Dockerfile installs a setuid sudo with NOPASSWD:ALL under "allow", and an
+// image carrying it must not be reused under a tier where root is not a
+// boundary.
+//
+// It is exported and shared with plan building because the tag is derived from
+// exactly these values: a second copy that drifted would produce a tag naming
+// an image the build never made.
+func BuildArgsFor(cfg *config.Config, guestRoot bool) map[string]string {
+	root := "deny"
+	if guestRoot {
+		root = "allow"
+	}
+	args := map[string]string{
+		"AGENTBOX_UID":        strconv.Itoa(os.Getuid()),
+		"AGENTBOX_GID":        strconv.Itoa(os.Getgid()),
+		"AGENTBOX_GUEST_ROOT": root,
+	}
+	for k, v := range cfg.Image.BuildArgs {
+		args[k] = v
+	}
+	return args
+}
+
 func (c *Ctx) buildImage(be backend.Backend, plan *Plan, noCache bool) error {
 	dir, err := c.WriteBuildContext()
 	if err != nil {
 		return err
 	}
-	// uid/gid are passed as build args so the project's [image].dockerfile can
-	// create the agent user at the invoking identity, which is half of the box
-	// image contract. A Dockerfile that ignores them still builds; its box then
-	// runs as whatever uid it baked, against a workspace owned by another.
-	args := map[string]string{
-		"AGENTBOX_UID": strconv.Itoa(os.Getuid()),
-		"AGENTBOX_GID": strconv.Itoa(os.Getgid()),
-	}
-	if plan.Spec.GuestRoot {
-		args["AGENTBOX_GUEST_ROOT"] = "allow"
-	}
-	for k, v := range c.Cfg.Config.Image.BuildArgs {
-		args[k] = v
-	}
 	c.Notef("building image %s", plan.Image.Ref)
-	if err := be.BuildImage(dir, plan.Image.Ref, args, noCache); err != nil {
+	if err := be.BuildImage(dir, plan.Image.Ref, plan.BuildArgs, noCache); err != nil {
 		return Softwaref("image build failed: %v", err)
 	}
 	return nil
-}
-
-// touchLastExec records activity for idle reaping.
-func (c *Ctx) touchLastExec(meta *state.BoxMeta) {
-	meta.LastExecAt = time.Now().UTC()
-	_ = c.Store.SaveBox(meta)
 }

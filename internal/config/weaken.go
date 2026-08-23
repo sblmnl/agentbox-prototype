@@ -31,6 +31,10 @@ var strictness = map[string][]any{
 	// No egress at all is stronger than a filtered proxy, which is stronger
 	// than an unfiltered route to the internet.
 	"network.mode": {"open", "proxy", "off"},
+	// The audit trail is the only record of what a box reached and what it
+	// was refused; turning it off does not change what is allowed, but it
+	// removes the evidence.
+	"network.audit": {false, true},
 	// Lookup-time filtering catches secrets created after the box starts;
 	// a static view does not. "auto" lands between them by construction.
 	"security.mask_mode": {"view", "auto", "filter"},

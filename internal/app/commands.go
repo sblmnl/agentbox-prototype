@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/sblmnl/agentbox/internal/backend"
@@ -104,7 +103,6 @@ func (c *Ctx) CmdRun(argv []string, interactiveShell bool) (int, error) {
 	defer lock.Release()
 
 	c.posture(plan)
-	c.touchLastExec(meta)
 
 	if len(argv) == 0 {
 		// `shell` means an interactive shell by definition -- that is what the
@@ -205,11 +203,22 @@ func (c *Ctx) recreate(meta *state.BoxMeta, plan *Plan) error {
 	if err == nil {
 		_ = be.Remove(plan.ResourceName, true)
 	}
+	// Every field createBox freezes is refreshed, not a chosen subset. A
+	// recreated box is built from current configuration by definition, so a
+	// field left behind is metadata describing a box that no longer exists --
+	// and ImageBuilt is the field `rm` consults to decide whether the image is
+	// agentbox's to reclaim. Stale at true after a switch from
+	// [image].dockerfile to [image].ref, it makes `rm` delete the user's own
+	// pinned image.
 	meta.ConfigDigest = c.ConfigDigest()
 	meta.ImageRef = plan.Image.Ref
+	meta.ImageBuilt = plan.Image.LocalBuild()
 	meta.MaskDigest = plan.MaskDigest()
+	meta.MaskMode = plan.MaskMode
 	meta.Backend = plan.Backend.Name
 	meta.Tier = string(plan.Backend.Tier)
+	meta.ForceIsolation = plan.Forced
+	meta.MemoryLimit = c.Cfg.Config.Resources.Memory
 	if err := c.Store.SaveBox(meta); err != nil {
 		return Softwaref("%v", err)
 	}
@@ -233,6 +242,15 @@ func (c *Ctx) CmdUp() error {
 	c.warnDrift(meta, plan)
 	if c.Opts.DryRun {
 		return c.printPlan(plan)
+	}
+	// --recreate is a global flag, so `up` honors it exactly as bare
+	// `agentbox` does. Accepting it and reusing the stale box -- right after
+	// printing a drift warning telling the user to recreate -- was the worst
+	// of both.
+	if c.Opts.Recreate {
+		if err := c.recreate(meta, plan); err != nil {
+			return err
+		}
 	}
 	lock, err := c.Store.LockBoxExclusive(c.Key)
 	if err != nil {
@@ -363,9 +381,11 @@ func (c *Ctx) CmdBuild(noCache bool) error {
 
 // WriteBuildContext copies the project's [image].dockerfile into the cache dir
 // and returns the build-context directory, named by the file's 16-hex content
-// digest so it matches the resolved tag. The context contains only the
-// Dockerfile, so it must be self-contained: install via RUN rather than COPY
-// from the host, and use [image].ref for an image whose build needs a context.
+// digest. The context contains only the Dockerfile, so it must be
+// self-contained: install via RUN rather than COPY from the host, and use
+// [image].ref for an image whose build needs a context. (The directory is
+// keyed on the file alone; the image *tag* also covers the build arguments,
+// which the context does not hold.)
 //
 // There is nothing to generate here. A project with no [image].dockerfile has
 // either pinned [image].ref, which is never built, or has not said what its
@@ -462,16 +482,6 @@ func (c *Ctx) CmdVersion() error {
 		fmt.Printf("backend %s (tier %s): %s\n", av.Name, av.Tier, status)
 	}
 	return nil
-}
-
-// SortedEnvKeys helps deterministic env output.
-func SortedEnvKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 func stdinIsTTY() bool  { return isTTY(os.Stdin) }

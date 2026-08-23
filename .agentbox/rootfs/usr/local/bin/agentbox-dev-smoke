@@ -135,7 +135,6 @@ dockerfile = "Dockerfile.box"
 
 [box]
 default_command = ["bash", "-l"]
-idle_timeout    = "30m"
 
 [workspace]
 mount    = "/workspace"

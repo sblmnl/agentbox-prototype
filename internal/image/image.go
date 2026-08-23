@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/sblmnl/agentbox/internal/config"
@@ -71,7 +72,16 @@ func (ErrNoImage) Error() string {
 // Resolve picks the image reference: an explicit [image].ref verbatim,
 // otherwise a build of the project's own [image].dockerfile, otherwise an
 // error.
-func Resolve(cfg *config.Config) (Resolution, error) {
+//
+// buildArgs is the complete set the build will be given -- AGENTBOX_UID,
+// AGENTBOX_GID and AGENTBOX_GUEST_ROOT as well as the project's own
+// [image].build_args -- because the tag has to identify the image the build
+// would produce, not the file it would produce it from. The scaffolded
+// Dockerfile branches on AGENTBOX_GUEST_ROOT to install sudo setuid with
+// NOPASSWD:ALL, so a tag keyed on contents alone let a box built under the vm
+// tier be reused verbatim under the container tier, where root is not a
+// boundary, with no build and no warning.
+func Resolve(cfg *config.Config, buildArgs map[string]string) (Resolution, error) {
 	if cfg.Image.Ref != "" {
 		res := Resolution{Ref: cfg.Image.Ref, Source: "config-ref"}
 		if cfg.Image.Dockerfile != "" {
@@ -82,35 +92,48 @@ func Resolve(cfg *config.Config) (Resolution, error) {
 	}
 	if cfg.Image.Dockerfile != "" {
 		res := Resolution{Source: "dockerfile"}
-		digest, err := hashDockerfileFile(cfg.Image.Dockerfile)
+		content, err := os.ReadFile(cfg.Image.Dockerfile)
 		if err != nil {
 			// The file may not exist yet at planning time; tag off its path so
 			// the plan stays stable and warn. The build reads it authoritatively
 			// and fails there if it is still missing.
-			sum := sha256.Sum256([]byte("dockerfile-path\x00" + cfg.Image.Dockerfile))
-			digest = hex.EncodeToString(sum[:])[:16]
+			content = []byte("dockerfile-path\x00" + cfg.Image.Dockerfile)
 			res.Warnings = append(res.Warnings, fmt.Sprintf(
 				"[image].dockerfile %q could not be read (%v); it must exist and be readable at build time", cfg.Image.Dockerfile, err))
 		}
-		res.Ref = "agentbox/box:" + digest
+		res.Ref = "agentbox/box:" + BuildDigest(content, buildArgs)
 		return res, nil
 	}
 	return Resolution{}, ErrNoImage{}
 }
 
-// DockerfileDigest returns the 16-hex tag suffix for a project's Dockerfile
-// contents, so editing the file produces a new tag and a rebuild.
+// BuildDigest returns the 16-hex tag suffix identifying one build: the
+// Dockerfile contents together with every build argument it will be given.
+// Editing either produces a new tag, and a new tag is a rebuild.
+func BuildDigest(content []byte, buildArgs map[string]string) string {
+	h := sha256.New()
+	h.Write([]byte("dockerfile\x00"))
+	h.Write(content)
+	h.Write([]byte("\x00build-args\x00"))
+	keys := make([]string, 0, len(buildArgs))
+	for k := range buildArgs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		// Length-prefixed rather than delimited: a build arg whose value
+		// contains the delimiter would otherwise collide with a different pair.
+		fmt.Fprintf(h, "%d:%s=%d:%s\x00", len(k), k, len(buildArgs[k]), buildArgs[k])
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// DockerfileDigest names the build-context directory for a Dockerfile. The
+// context holds that file and nothing else, so it is keyed on the file alone
+// -- unlike the image tag, which also depends on the build arguments.
 func DockerfileDigest(content []byte) string {
 	sum := sha256.Sum256(append([]byte("dockerfile\x00"), content...))
 	return hex.EncodeToString(sum[:])[:16]
-}
-
-func hashDockerfileFile(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	return DockerfileDigest(data), nil
 }
 
 // ScaffoldBase is the base image the scaffolded Dockerfile starts from. It is

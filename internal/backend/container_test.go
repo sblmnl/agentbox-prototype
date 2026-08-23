@@ -2,6 +2,8 @@ package backend
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -188,4 +190,196 @@ func TestOpenModeSkipsTheIsolatedGateway(t *testing.T) {
 	if len(calls) != 1 || slices.Contains(calls[0], isolatedGatewayOpt) {
 		t.Fatalf("open mode must not ask for an isolated bridge: %v", calls)
 	}
+}
+
+// argAfter returns the value following a flag on a create command line.
+func argAfter(args []string, flag string) (string, bool) {
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == flag {
+			return args[i+1], true
+		}
+	}
+	return "", false
+}
+
+func createCall(t *testing.T, fake *fakeEngine, name string) []string {
+	t.Helper()
+	for _, call := range fake.calls {
+		if len(call) > 2 && call[0] == "create" && call[2] == name {
+			return call
+		}
+	}
+	t.Fatalf("no create call for %q in %v", name, fake.calls)
+	return nil
+}
+
+func hardenedSpec(t *testing.T) *BoxSpec {
+	s := containerProxySpec(t, "hard")
+	s.ReadOnlyRoot = true
+	s.NoNewPrivileges = true
+	s.CapDrop = []string{"ALL"}
+	s.Userns = "auto"
+	s.Seccomp = "default"
+	return s
+}
+
+// [security.container] is six required keys. They used to be decoded, ranked
+// for weakening warnings, and then read by nothing: Create hardcoded its own
+// flags. A config that states a boundary the box does not have is worse than
+// no key at all -- and the cap_add warning, which said added capabilities
+// weaken the boundary while the capabilities were discarded, was the opposite
+// of the truth.
+func TestContainerHardeningComesFromTheConfig(t *testing.T) {
+	fake := &fakeEngine{}
+	c := testContainer(fake)
+	spec := hardenedSpec(t)
+	if err := c.Create(spec); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	args := createCall(t, fake, spec.ResourceName)
+	for _, want := range []string{"--read-only", "--security-opt", "no-new-privileges", "--cap-drop"} {
+		if !contains(args, want) {
+			t.Errorf("create is missing %q: %v", want, args)
+		}
+	}
+
+	// And the other way: what the config does not ask for is not applied.
+	fake2 := &fakeEngine{}
+	c2 := testContainer(fake2)
+	loose := hardenedSpec(t)
+	loose.ReadOnlyRoot = false
+	loose.NoNewPrivileges = false
+	loose.CapDrop = nil
+	loose.CapAdd = []string{"NET_ADMIN"}
+	if err := c2.Create(loose); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	args2 := createCall(t, fake2, loose.ResourceName)
+	if contains(args2, "--read-only") {
+		t.Errorf("read_only_root = false still produced --read-only: %v", args2)
+	}
+	if contains(args2, "no-new-privileges") {
+		t.Errorf("no_new_privileges = false still produced the security-opt: %v", args2)
+	}
+	if contains(args2, "--cap-drop") {
+		t.Errorf("an empty cap_drop still dropped capabilities: %v", args2)
+	}
+	if v, ok := argAfter(args2, "--cap-add"); !ok || v != "NET_ADMIN" {
+		t.Errorf("cap_add was discarded: %v", args2)
+	}
+	// An unconfined seccomp profile is a universal refusal. The config layer
+	// rejects it first; the backend refuses it too, so no path into Create can
+	// construct a box with unfiltered syscalls.
+	unconfined := hardenedSpec(t)
+	unconfined.Seccomp = "unconfined"
+	if err := testContainer(&fakeEngine{}).Create(unconfined); err == nil {
+		t.Error("an unconfined seccomp profile must be refused by the backend as well as the config layer")
+	}
+	// cap_drop is applied before cap_add, so ["ALL"] plus ["NET_ADMIN"] means
+	// what it reads as.
+	both := hardenedSpec(t)
+	both.CapAdd = []string{"NET_ADMIN"}
+	fake3 := &fakeEngine{}
+	if err := testContainer(fake3).Create(both); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	args3 := createCall(t, fake3, both.ResourceName)
+	if indexOf(args3, "--cap-drop") > indexOf(args3, "--cap-add") {
+		t.Errorf("cap_add must be applied after cap_drop: %v", args3)
+	}
+}
+
+// userns is the key the rootless-Podman workspace-writability error names, so
+// it has to reach the engine -- and it has to mean something different under
+// each engine, because keep-id is a Podman feature Docker has no equivalent
+// for.
+func TestUsernsIsEngineAware(t *testing.T) {
+	run := func(engine, userns string) ([]string, error) {
+		fake := &fakeEngine{}
+		c := NewContainerBackend(engine)
+		c.Runner = fake.runner
+		spec := hardenedSpec(t)
+		spec.Userns = userns
+		if err := c.Create(spec); err != nil {
+			return nil, err
+		}
+		for _, call := range fake.calls {
+			if len(call) > 2 && call[0] == "create" && call[2] == spec.ResourceName {
+				return call, nil
+			}
+		}
+		return nil, errors.New("no create call")
+	}
+
+	args, err := run("podman", "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := argAfter(args, "--userns"); !ok || v != "keep-id" {
+		t.Errorf("userns = auto under podman must map the invoking user: %v", args)
+	}
+	args, err = run("docker", "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := argAfter(args, "--userns"); ok {
+		t.Errorf("docker has no keep-id and does not remap by default; auto must add nothing: %v", args)
+	}
+	args, err = run("docker", "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := argAfter(args, "--userns"); !ok || v != "host" {
+		t.Errorf("userns = host must reach the engine: %v", args)
+	}
+	if _, err := run("docker", "keep-id"); err == nil {
+		t.Error("keep-id under docker must be refused by name, not silently dropped")
+	}
+	args, err = run("podman", "off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := argAfter(args, "--userns"); ok {
+		t.Errorf("userns = off must leave the engine default alone: %v", args)
+	}
+}
+
+// A seccomp profile that is neither name is a path the project ships. A typo
+// there is a config error naming the file, not "no such file" attached to an
+// engine create.
+func TestSeccompProfilePathIsChecked(t *testing.T) {
+	fake := &fakeEngine{}
+	spec := hardenedSpec(t)
+	spec.Seccomp = filepath.Join(t.TempDir(), "nope.json")
+	err := testContainer(fake).Create(spec)
+	if err == nil {
+		t.Fatal("a seccomp profile that does not exist must be refused")
+	}
+	if !strings.Contains(err.Error(), "seccomp") || !strings.Contains(err.Error(), spec.Seccomp) {
+		t.Errorf("the error must name the key and the file: %v", err)
+	}
+
+	profile := filepath.Join(t.TempDir(), "profile.json")
+	if werr := os.WriteFile(profile, []byte("{}"), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	fake2 := &fakeEngine{}
+	spec2 := hardenedSpec(t)
+	spec2.Seccomp = profile
+	if err := testContainer(fake2).Create(spec2); err != nil {
+		t.Fatal(err)
+	}
+	args := createCall(t, fake2, spec2.ResourceName)
+	if !contains(args, "seccomp="+profile) {
+		t.Errorf("the profile path did not reach the engine: %v", args)
+	}
+}
+
+func indexOf(hay []string, needle string) int {
+	for i, s := range hay {
+		if s == needle {
+			return i
+		}
+	}
+	return -1
 }

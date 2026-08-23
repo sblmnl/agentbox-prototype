@@ -14,7 +14,6 @@ type Config struct {
 
 	Box struct {
 		DefaultCommand []string
-		IdleTimeout    string
 	}
 	Workspace struct {
 		Mount    string
@@ -82,7 +81,6 @@ func Decode(tree map[string]any) (*Config, error) {
 	c.Version = g.i("version", 0)
 
 	c.Box.DefaultCommand = g.list("box.default_command")
-	c.Box.IdleTimeout = g.s("box.idle_timeout", "")
 
 	c.Workspace.Mount = g.s("workspace.mount", "")
 	c.Workspace.ReadOnly = g.b("workspace.readonly", false)
@@ -133,6 +131,17 @@ func Decode(tree map[string]any) (*Config, error) {
 	// and say nothing about the twenty-odd keys the user also has to write.
 	if c.Version != 0 && c.Version != 1 {
 		return nil, fmt.Errorf("version: unsupported config version %d (this release supports version = 1)", c.Version)
+	}
+	// A universal refusal, documented as one in agentbox-security(7): agentbox
+	// will not construct a box with an unconfined seccomp profile, whichever
+	// layer asked for it. Unfiltered syscalls make the rest of the container
+	// tier's hardening decorative, so this is the one [security.container]
+	// value that is an error rather than a warning. The key still exists to let
+	// a project supply a *stricter* profile of its own.
+	if c.Security.Container.Seccomp == "unconfined" {
+		return nil, fmt.Errorf("security.container.seccomp: \"unconfined\" is refused under both tiers -- " +
+			"unfiltered syscalls make the rest of the container boundary decorative. " +
+			"Use \"default\" for the engine's profile, or a path to a stricter profile this project ships")
 	}
 	return c, nil
 }

@@ -148,8 +148,15 @@ lowering requires
 .BR \-\-force\-isolation .
 .TP
 .BI \-\-force\-isolation " TIER"
-Run below the project's declared isolation floor. Recorded in the box's
-metadata and warned about on every subsequent invocation.
+Run below the project's declared isolation floor.
+TIER is
+.B container
+or
+.BR vm ;
+anything else is a usage error, because a value that ranked as the weaker tier
+by accident would lower the floor without saying so. Lowering is recorded in
+the box's metadata and warned about on every subsequent invocation; a TIER at or
+above the floor simply raises it and is not recorded.
 .TP
 .BI \-e " KEY=VAL" "\fR, \fP" \-\-env " KEY=VAL"
 Set an environment variable inside the box.
@@ -162,7 +169,15 @@ Override the egress mode:
 .BR off ", " proxy ", or " open .
 .TP
 .B \-\-rebuild
-Rebuild the image before starting.
+Rebuild the image before starting, whether or not the box already exists. A box
+is not re\-imaged in place, so rebuilding under an existing box leaves that box
+on the image it was created from until
+.B \-\-recreate
+replaces it; agentbox says so when that happens. For a pinned
+.B [image].ref
+there is nothing to build and agentbox refuses rather than doing nothing. Use
+.B agentbox build \-\-no\-cache
+to rebuild without the layer cache.
 .TP
 .B \-\-recreate
 Recreate the box from current configuration, keeping its persistent home.

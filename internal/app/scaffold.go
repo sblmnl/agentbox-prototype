@@ -44,9 +44,8 @@ version = 1
 dockerfile = "` + DockerfileName + `"
 
 [box]
-# What a bare ` + "`agentbox`" + ` runs in the box, and how long an idle box lives.
+# What a bare ` + "`agentbox`" + ` runs in the box.
 default_command = ["bash", "-l"]
-idle_timeout    = "30m"
 
 [workspace]
 # Where this tree appears inside the box, and whether the box may write to it.

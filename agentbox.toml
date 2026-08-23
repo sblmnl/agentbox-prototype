@@ -1,4 +1,16 @@
 # agentbox project configuration — see agentbox.toml(5)
+#
+# This repository's box IS the development rig: agentbox is the one project
+# agentbox cannot test from inside an ordinary box, because half of it only
+# runs when there is a container engine, a Kata runtime, a mount namespace you
+# may write to and a /dev/fuse to serve. So the default box carries them, and
+# plain `agentbox up` is enough — see dev/README.md.
+#
+# Three of the settings below are deliberately weaker than agentbox's own
+# defaults, and agentbox names each one in a warning on every invocation. That
+# is working as intended, not noise to suppress: dev/README.md has a section on
+# what each one buys. Anyone who clones this repository gets this box, so the
+# warnings are also how they find out.
 version = 1
 
 [agents]
@@ -6,14 +18,70 @@ install = ["claude-code"]
 channel = "stable"
 
 [toolchains]
+# Not what this repository compiles — agentbox is one Go binary. They are here
+# because the generated Dockerfile's toolchain installs are themselves a thing
+# that breaks, and building them on every box is what catches it.
 dotnet = "10"
 node   = "24"
 python = "3.13"
+go     = "1.26.5"
+rust   = "1.97.1"
+
+[image]
+# Built by `make dev-image`, from dev/Dockerfile: the container engine, the
+# Kata runtime and the guest artifacts that let this box create nested boxes.
+# This is [image].base, not [image].dockerfile, so agentbox's generated
+# Dockerfile still layers the toolchains, the agent and the `agent` user on
+# top — the rig tests the normal image pipeline rather than bypassing it.
+#
+# Nothing publishes this tag; `make dev-image` is what makes it exist, and a
+# box built before an edit to dev/ needs `--rebuild --recreate` to pick it up.
+base = "agentbox-devbase:1"
+
+# `make all` is the documented pre-PR gate and `make man-lint` needs mandoc;
+# neither is in the generated image's baseline package set.
+packages = ["make", "mandoc"]
 
 [network]
-mode    = "proxy"
+# WEAKENED: "open", not "proxy" — and this one is not about privilege.
+#
+# A nested box in proxy mode runs its own squid, and squid has to resolve the
+# hosts it is asked for. Under an outer *proxy*-mode box there is no resolver
+# and no route off the bridge for one to use, so every nested box in proxy mode
+# would fail to reach anything and agentbox's central feature would be the one
+# thing this box could not test. Open mode gives the box a real resolver and a
+# routable path, which the nested squid then enforces its allowlist over.
+mode = "open"
+# Inert under "open" — the allowlist does not apply — but the bundle is also
+# what mutes the agent's telemetry, which is why it stays.
 bundles = ["agent:claude-code", "github"]
 allow   = []
 
 [security]
 min_isolation = "vm"
+
+# WEAKENED: the generated Dockerfile strips setuid bits filesystem-wide at the
+# end of the build — including sudo's, which it installed a few layers earlier
+# for guest_root = "allow". With the default in place the box has a sudo that is
+# installed, on PATH, and inert, so nothing inside can reach root and nothing
+# can start the nested engine. This is the setting people miss; the doctor
+# names it.
+strip_setuid = false
+
+[security.vm]
+# WEAKENED: the engine inside the box, which is what the whole rig exists for.
+# The box is created with every capability and an open device cgroup -- but
+# with no host device nodes passed in, which is why it is not --privileged;
+# see dev/README.md. Under this tier the loosening is guest-local, confined by
+# the KVM barrier. That is why the setting exists here and nowhere else.
+nested_docker = true
+guest_root    = "allow"
+
+[resources]
+# A nested engine, its image store and a nested guest all come out of this
+# box's budget. 8g is what the container-tier tests fit comfortably in, and it
+# leaves the host something to work with. Raise it if a nested vm-tier guest —
+# which pays for its own memory on top of the engine's — comes up short, or if
+# agentbox-dev-up falls back to a tmpfs image store, which is also this budget.
+memory = "8g"
+cpus   = 6

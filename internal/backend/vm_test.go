@@ -1,7 +1,9 @@
 package backend
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -75,6 +77,11 @@ func (f *fakeEngine) callMatching(sub string) []string {
 
 func testVM(t *testing.T, fake *fakeEngine, canMount bool) (*VMBackend, *[]string) {
 	t.Helper()
+	// Subnet allocation also excludes the networks this machine sits on, so
+	// without a stub every allocation assertion would depend on the address
+	// the test runner happens to have -- and a machine inside the box pool
+	// (a nested agentbox, or an ISP handing out 100.64/10) would fail them.
+	stubLocalSubnets(t)
 	v := NewVMBackend("docker/kata", t.TempDir())
 	v.Runner = fake.runner
 	v.canMountView = func() bool { return canMount }
@@ -133,7 +140,12 @@ func TestVMCreateFlags(t *testing.T) {
 
 	for _, want := range []string{
 		"--runtime kata",
-		"--privileged", // nested_docker, guest-local under the vm runtime
+		// nested_docker, guest-local under the vm runtime. Deliberately not
+		// --privileged: see TestVMNestedDockerPassesNoHostDevices.
+		"--cap-add ALL",
+		"--security-opt seccomp=unconfined",
+		"--security-opt apparmor=unconfined",
+		"--device-cgroup-rule a *:* rwm",
 		"--annotation io.katacontainers.config.hypervisor.enable_mem_prealloc=true",
 		"--mount type=bind,src=/src/tree,dst=/workspace",
 		"--mount type=bind,src=/dev/null,dst=/workspace/.env,readonly",
@@ -147,11 +159,75 @@ func TestVMCreateFlags(t *testing.T) {
 			t.Errorf("create args missing %q:\n%s", want, joined)
 		}
 	}
-	// Container-tier hardening knobs are scoped away from this tier:
-	// the boundary is the KVM barrier, not capability arithmetic.
-	for _, absent := range []string{"--cap-drop", "--read-only", "--pids-limit", "--security-opt"} {
+	// Container-tier hardening knobs are scoped away from this tier: the
+	// boundary is the KVM barrier, not capability arithmetic. --security-opt
+	// is absent from this list on purpose -- the two the vm tier passes
+	// loosen rather than harden, and they are asserted present above.
+	for _, absent := range []string{"--cap-drop", "--read-only", "--pids-limit"} {
 		if strings.Contains(joined, absent) {
 			t.Errorf("create args must not carry container-tier flag %q:\n%s", absent, joined)
+		}
+	}
+}
+
+// The nested engine gets every capability and an open device cgroup; it must
+// never get --privileged. Docker's privileged flag also enumerates every host
+// /dev node into the OCI spec, and the Kata shim then has to materialize each
+// one inside the guest -- it dies on the first that the guest's own default
+// device set already provides:
+//
+//	failed to create shim task: Creating container device
+//	LinuxDevice { path: "/dev/full", typ: C, major: 1, minor: 7, ... }
+//
+// A CRI deployment suppresses that with the runtime handler's
+// privileged_without_host_devices, but agentbox drives the engine directly and
+// never goes through CRI, so that option is not reachable from here. Passing
+// no host devices at all is: it fixes the failure and makes "guest-local" a
+// property of the flags rather than of a runtime setting nobody set.
+func TestVMNestedDockerPassesNoHostDevices(t *testing.T) {
+	fake := &fakeEngine{}
+	v, _ := testVM(t, fake, false)
+
+	spec := proxySpec(t, "t1")
+	spec.NestedDocker = true
+	if err := v.SetupShare(spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Create(spec); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(fake.call("create"), " ")
+
+	if strings.Contains(joined, "--privileged") {
+		t.Errorf("nested_docker must not use --privileged: it passes the host's device nodes "+
+			"to the guest and the kata shim fails to create them:\n%s", joined)
+	}
+	if strings.Contains(joined, "--device ") {
+		t.Errorf("no host device may be passed to the guest:\n%s", joined)
+	}
+	if !strings.Contains(joined, "--device-cgroup-rule a *:* rwm") {
+		t.Errorf("the nested engine needs an open device cgroup (which passes no nodes):\n%s", joined)
+	}
+}
+
+// The converse: a box that did not ask for a nested engine gets none of the
+// loosening. This is the refusal path for the one weakening the vm tier has.
+func TestVMWithoutNestedDockerIsNotLoosened(t *testing.T) {
+	fake := &fakeEngine{}
+	v, _ := testVM(t, fake, false)
+
+	spec := proxySpec(t, "t1")
+	if err := v.SetupShare(spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Create(spec); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(fake.call("create"), " ")
+
+	for _, absent := range []string{"--privileged", "--cap-add", "--security-opt", "--device-cgroup-rule"} {
+		if strings.Contains(joined, absent) {
+			t.Errorf("nested_docker is off, so %q must not appear:\n%s", absent, joined)
 		}
 	}
 }
@@ -582,6 +658,70 @@ func TestVMCreateNetworkRetriesOnSubnetCollision(t *testing.T) {
 	}
 	if spec.ProxyAddr == "100.64.0.2" {
 		t.Errorf("ProxyAddr still points into the subnet that lost the race: %s", spec.ProxyAddr)
+	}
+}
+
+// stubLocalSubnets replaces this machine's own interface networks for the
+// duration of one test.
+func stubLocalSubnets(t *testing.T, cidrs ...string) {
+	t.Helper()
+	var nets []*net.IPNet
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			t.Fatalf("bad test CIDR %q: %v", c, err)
+		}
+		nets = append(nets, n)
+	}
+	prev := localSubnets
+	localSubnets = func() ([]*net.IPNet, error) { return nets, nil }
+	t.Cleanup(func() { localSubnets = prev })
+}
+
+// A subnet this machine already sits on is as taken as one the engine holds,
+// and the engine's network list cannot see it. The case that bites is
+// agentbox inside agentbox -- the dev rig -- where the outer box's bridge
+// came from this same pool: claiming it again gives the guest a second
+// connected route for the range its own proxy lives in, and the engine
+// accepts that without complaint.
+func TestVMAllocateSubnetSkipsLocalInterfaces(t *testing.T) {
+	fake := &fakeEngine{outputs: map[string]string{"network ls": ""}}
+	v, _ := testVM(t, fake, false)
+	stubLocalSubnets(t, "100.64.0.0/24", "10.0.0.0/8")
+
+	spec := proxySpec(t, "nested")
+	if err := v.CreateNetwork(spec); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(fake.callMatching("-int"), " ")
+	if !strings.Contains(joined, "--subnet 100.64.1.0/24") {
+		t.Errorf("allocation landed on a subnet this machine already sits on:\n%s", joined)
+	}
+	if spec.ProxyAddr != "100.64.1.2" {
+		t.Errorf("ProxyAddr = %q, want 100.64.1.2 (inside the allocated subnet)", spec.ProxyAddr)
+	}
+}
+
+// The check is best-effort, but not silent: a machine whose interfaces cannot
+// be read still gets a box, and is told which check it lost.
+func TestVMAllocateSubnetWarnsWhenInterfacesUnreadable(t *testing.T) {
+	fake := &fakeEngine{outputs: map[string]string{"network ls": ""}}
+	v, warnings := testVM(t, fake, false)
+	prev := localSubnets
+	localSubnets = func() ([]*net.IPNet, error) { return nil, errors.New("no netlink") }
+	t.Cleanup(func() { localSubnets = prev })
+
+	if err := v.CreateNetwork(proxySpec(t, "blind")); err != nil {
+		t.Fatalf("an unreadable interface list must not fail the box: %v", err)
+	}
+	var found bool
+	for _, w := range *warnings {
+		if strings.Contains(w, "network interfaces") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no warning about the skipped check: %v", *warnings)
 	}
 }
 

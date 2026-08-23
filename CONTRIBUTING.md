@@ -40,6 +40,36 @@ $ make all            # gofmt check + vet + build + test
 - Tests that need a Docker daemon are excluded from `go test ./...` by
   design; keep unit coverage for the logic they exercise.
 
+### Testing agentbox from inside a box
+
+`dev/` builds a base image carrying a container engine, a Kata runtime and the
+guest artifacts they need, so a box built on it can create **nested** boxes
+and drive agentbox against a real engine rather than a fake one:
+
+This repository's `agentbox.toml` selects that base image, so the rig is the
+default box and there is no `-c` to pass:
+
+```console
+$ make dev-image            # on the host, once; nothing publishes the tag
+$ agentbox shell
+$ agentbox-dev-doctor && agentbox-dev-smoke
+```
+
+The nested engine starts with the box — `agentbox-dev-init` is the base image's
+entrypoint — so there is no setup step inside it. That start is best-effort, so
+if the engine is missing the doctor says so and `sudo agentbox-dev-up` reruns it
+in the foreground.
+
+The nested container tier works anywhere; the nested vm tier needs a usable
+`/dev/kvm` *inside* the box, which most hosts do not provide. The doctor says
+which of the two you have and why.
+
+Because the rig is the default box, this repository ships a config that is
+deliberately weaker than agentbox's own defaults in three named ways, and
+agentbox warns about each on every invocation. Those warnings are expected here
+and should not be suppressed — see [dev/README.md](dev/README.md) for what each
+one buys.
+
 ## Pull requests
 
 1. One logical change per PR. Refactors separate from behavior changes.

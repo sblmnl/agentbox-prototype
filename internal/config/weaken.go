@@ -41,6 +41,13 @@ var strictness = map[string][]any{
 	"security.container.no_new_privileges": {false, true},
 	// A guest that can become root can unmount the masks expressed inside it.
 	"security.vm.guest_root": {"allow", "deny"},
+	// A nested engine means the box is created with every capability and an
+	// open device cgroup. That lands inside the guest and goes no further,
+	// which is why the key exists at this tier at all -- but it is still
+	// every capability inside the boundary the masks are expressed at, so a
+	// workspace turning it on is a reduction the user is entitled to hear
+	// about.
+	"security.vm.nested_docker": {true, false},
 }
 
 // WeakenedByWorkspace reports every security-relevant key where the workspace

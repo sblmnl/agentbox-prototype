@@ -317,17 +317,52 @@ func (v *VMBackend) usedSubnets() ([]*net.IPNet, error) {
 	return used, nil
 }
 
+// localSubnets returns the IPv4 networks this machine's own interfaces sit
+// on. It is a package variable so tests can supply a machine.
+var localSubnets = func() ([]*net.IPNet, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	var out []*net.IPNet
+	for _, a := range addrs {
+		n, ok := a.(*net.IPNet)
+		if !ok || n.IP.To4() == nil || n.IP.IsLoopback() {
+			continue
+		}
+		out = append(out, &net.IPNet{IP: n.IP.Mask(n.Mask), Mask: n.Mask})
+	}
+	return out, nil
+}
+
 // allocateSubnet picks a free /24 for a box bridge and its .1 gateway.
 //
 // skip holds subnets this call already tried and lost. Excluding them is what
 // makes the retry terminate: re-surveying is not enough on its own, because
 // the survey can still be reporting the moment before the winner's network
 // appeared, and we would pick the same address forever.
+//
+// The engine's network list is not the whole picture. A subnet this machine
+// already sits on is just as taken, and claiming it installs a second
+// connected route for an address range that is already reachable -- the
+// engine accepts that happily and the box's egress then goes to a bridge
+// instead of to its gateway. Two machines land there: a host whose ISP hands
+// out 100.64.0.0/10 (it is carved for exactly that use too), and a box
+// running agentbox inside agentbox, whose own bridge came from this same
+// pool and is invisible to the nested engine's network list.
 func (v *VMBackend) allocateSubnet(skip map[string]bool) (subnet, gateway string, err error) {
 	used, err := v.usedSubnets()
 	if err != nil {
 		return "", "", err
 	}
+	local, lerr := localSubnets()
+	if lerr != nil {
+		// Not fatal: a machine whose interfaces cannot be enumerated can still
+		// be given a subnet, it just loses this check. Saying so beats a box
+		// whose networking is subtly wrong for a reason nothing mentioned.
+		v.Warnf("could not read this machine's own network interfaces (%v); the box bridge may be allocated on a subnet that is already reachable", lerr)
+	}
+	used = append(used, local...)
 	for a := 64; a < 128; a++ {
 		for b := 0; b < 256; b++ {
 			base := fmt.Sprintf("100.%d.%d.0", a, b)
@@ -444,9 +479,35 @@ func (v *VMBackend) Create(spec *BoxSpec) error {
 	}
 	if spec.NestedDocker {
 		// A nested container engine is permitted at this tier because it is
-		// guest-local. The engine flag is confined to the guest by the VM
-		// runtime (Kata: privileged_without_host_devices).
-		args = append(args, "--privileged")
+		// guest-local -- and these four flags are what make that true, rather
+		// than --privileged plus a hope about the runtime.
+		//
+		// --privileged does two separable things: it grants every capability,
+		// and it enumerates every host /dev node into the OCI spec. Only the
+		// first is wanted. The second is what a CRI deployment turns off with
+		// the runtime handler's privileged_without_host_devices -- a *CRI*
+		// option, which agentbox never reaches, because it drives the engine
+		// directly and not through CRI. So under Kata the host devices really
+		// were handed to the guest, and the shim died trying to create the
+		// first one that the guest's own default device set already had:
+		//
+		//   failed to create shim task: Creating container device
+		//   LinuxDevice { path: "/dev/full", typ: C, major: 1, minor: 7, ... }
+		//
+		// --device-cgroup-rule widens the device cgroup without passing a
+		// single device *node*, which is exactly the half of --privileged the
+		// nested engine needs. Nothing host-side crosses the KVM barrier, so
+		// the guest-local claim is now structural.
+		//
+		// The two --security-opt values loosen; they are not the container
+		// tier's hardening knobs arriving here by the back door. dockerd's own
+		// containers cannot be confined by profiles the guest never loaded.
+		args = append(args,
+			"--cap-add", "ALL",
+			"--security-opt", "seccomp=unconfined",
+			"--security-opt", "apparmor=unconfined",
+			"--device-cgroup-rule", "a *:* rwm",
+		)
 	}
 
 	wsMode := ""

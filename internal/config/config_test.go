@@ -231,6 +231,13 @@ func TestWorkspaceWeakeningWarnsPerKey(t *testing.T) {
 			wantKey:    "security.vm.guest_root",
 			wantValues: []string{`"deny"`, `"allow"`},
 		},
+		{
+			name:       "nested engine enabled",
+			userTOML:   "[security.vm]\nnested_docker = false\n",
+			wsTOML:     "version = 1\n[security.vm]\nnested_docker = true\n",
+			wantKey:    "security.vm.nested_docker",
+			wantValues: []string{"false", "true"},
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -336,6 +343,28 @@ func TestWorkspaceWeakeningAgainstBuiltinDefault(t *testing.T) {
 	if !found {
 		t.Errorf("a workspace opening egress against the proxy default must warn; warnings: %v", res.Warnings)
 	}
+}
+
+// nested_docker is the one weakening a repository can hand its contributors
+// without them ever writing a config of their own: it defaults to false, and
+// turning it on creates the box with every capability. agentbox's own repository does
+// exactly this for the dev rig, which is why the silent version of it would be
+// easy to stop noticing.
+func TestNestedDockerWeakeningAgainstBuiltinDefault(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, filepath.Join(ws, "agentbox.toml"),
+		"version = 1\n[security]\nmin_isolation = \"vm\"\n[security.vm]\nnested_docker = true\n")
+	res, err := load(t, LoadOptions{WorkspaceRoot: ws})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "security.vm.nested_docker") {
+			return
+		}
+	}
+	t.Errorf("a workspace enabling the nested engine (--cap-add ALL) against the false default must warn; warnings: %v",
+		res.Warnings)
 }
 
 // cap_add non-empty warns.

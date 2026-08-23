@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# agentbox-dev-smoke -- drive a real box through agentbox's contract, from
+# inside the dev rig.
+#
+# This is the test that cannot be a Go test: it creates nested boxes with the
+# engine and the Kata runtime this image carries, and checks the properties
+# agentbox promises rather than the functions that implement them -- that a
+# masked file reads as empty from inside the box, that an allowlisted host is
+# reachable and a non-allowlisted one is not, that the refusal reaches the
+# proxy log, and that teardown removes what it made.
+#
+#   agentbox-dev-smoke                  both tiers (the vm tier skips itself
+#                                       when this box has no usable KVM)
+#   agentbox-dev-smoke --tier container just one tier
+#   agentbox-dev-smoke --keep           leave the scratch boxes for inspection
+#
+# It exits non-zero if any check fails. AGENTBOX_BIN selects the binary under
+# test; without it the repository at AGENTBOX_REPO (default /workspace) is
+# built.
+set -uo pipefail
+
+TIERS="container vm"
+KEEP=0
+REPO=${AGENTBOX_REPO:-/workspace}
+NESTED_BASE=${AGENTBOX_DEV_NESTED_BASE:-ubuntu:26.04}
+ALLOWED_URL=${AGENTBOX_DEV_ALLOWED_URL:-https://github.com}
+DENIED_URL=${AGENTBOX_DEV_DENIED_URL:-https://example.com}
+
+PASS=0
+FAIL=0
+SCRATCH=
+BIN=
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tier) TIERS=$2; shift 2 ;;
+    --keep) KEEP=1; shift ;;
+    -h | --help) sed -n '2,20p' "$0"; exit 0 ;;
+    *) echo "agentbox-dev-smoke: unknown argument $1" >&2; exit 64 ;;
+  esac
+done
+
+say()  { printf '\n== %s\n' "$*"; }
+pass() { PASS=$((PASS + 1)); printf '  [pass] %s\n' "$*"; }
+bad()  { FAIL=$((FAIL + 1)); printf '  [FAIL] %s\n' "$*"; }
+skip() { printf '  [skip] %s\n' "$*"; }
+
+# check <description> <expected-exit> <command...>
+#
+# The command may be a shell function, so nothing here wraps it in `timeout`;
+# the per-invocation limit lives in box() instead, which runs a real binary.
+check() {
+  local desc=$1 want=$2; shift 2
+  local out rc
+  out=$("$@" 2>&1); rc=$?
+  if [ "$rc" -eq "$want" ]; then
+    pass "$desc"
+  else
+    bad "$desc (exit $rc, wanted $want)"
+    printf '%s\n' "$out" | sed 's/^/         | /' | tail -n 15
+  fi
+}
+
+# check_out <description> <expected-stdout> <command...>
+check_out() {
+  local desc=$1 want=$2; shift 2
+  local out
+  out=$("$@" 2>/dev/null)
+  if [ "$out" = "$want" ]; then
+    pass "$desc"
+  else
+    bad "$desc (got \"$out\", wanted \"$want\")"
+  fi
+}
+
+cleanup() {
+  [ -n "$SCRATCH" ] || return 0
+  if [ "$KEEP" -eq 1 ]; then
+    printf '\nscratch workspaces kept at %s\n' "$SCRATCH"
+    return 0
+  fi
+  local ws
+  [ -n "$BIN" ] || { rm -rf "$SCRATCH"; return 0; }
+  for ws in "$SCRATCH"/*; do
+    [ -d "$ws" ] || continue
+    "$BIN" -w "$ws" -C "$ws" -q rm >/dev/null 2>&1
+  done
+  rm -rf "$SCRATCH"
+}
+
+resolve_binary() {
+  if [ -n "${AGENTBOX_BIN:-}" ] && [ -x "$AGENTBOX_BIN" ]; then
+    BIN=$AGENTBOX_BIN
+    return 0
+  fi
+  command -v go >/dev/null 2>&1 ||
+    { echo "agentbox-dev-smoke: no AGENTBOX_BIN and no go toolchain to build one" >&2; exit 1; }
+  [ -d "$REPO/cmd/agentbox" ] ||
+    { echo "agentbox-dev-smoke: no agentbox sources at $REPO (set AGENTBOX_REPO)" >&2; exit 1; }
+  BIN=$SCRATCH/agentbox
+  say "building the binary under test from $REPO"
+  ( cd "$REPO" && go build -o "$BIN" ./cmd/agentbox ) ||
+    { echo "agentbox-dev-smoke: build failed" >&2; exit 1; }
+  printf '  built %s\n' "$BIN"
+}
+
+# A scratch workspace: a secret the mask must hide, a file it must not touch,
+# and a box image built through agentbox's own [image].dockerfile path.
+#
+# The nested box cannot use this rig's base image -- the nested engine has its
+# own image store and would go to a registry looking for a tag that only
+# exists on the host. Building one is the better answer anyway: it puts the
+# image pipeline itself under test, and it is what gives the box the curl the
+# egress checks need.
+make_workspace() { # $1 = tier
+  local tier=$1 ws=$SCRATCH/$tier
+  mkdir -p "$ws"
+  printf 'SECRET=hunter2\n' > "$ws/.env"
+  printf 'hello\n' > "$ws/README"
+  printf '.env\n*.key\n' > "$ws/.agentignore"
+  cat > "$ws/Dockerfile.box" <<EOF
+FROM $NESTED_BASE
+RUN apt-get update \\
+    && apt-get install -y --no-install-recommends ca-certificates curl \\
+    && rm -rf /var/lib/apt/lists/*
+EOF
+  cat > "$ws/agentbox.toml" <<EOF
+version = 1
+
+[image]
+dockerfile = "Dockerfile.box"
+
+[network]
+mode    = "proxy"
+bundles = ["github"]
+
+[security]
+min_isolation = "$tier"
+EOF
+  printf '%s' "$ws"
+}
+
+box() { # box <workspace> <args...>
+  local ws=$1; shift
+  timeout 900 "$BIN" -w "$ws" -C "$ws" "$@"
+}
+
+run_tier() {
+  local tier=$1 ws
+  say "tier: $tier"
+
+  if [ "$tier" = vm ] && ! { [ -e /dev/kvm ] && grep -qw kvm /proc/misc; }; then
+    skip "no usable KVM in this box; the nested vm tier cannot run here (agentbox-dev-doctor explains why)"
+    return 0
+  fi
+
+  ws=$(make_workspace "$tier")
+
+  # The plan is the contract --dry-run publishes; check it before anything
+  # exists, which is exactly the claim --dry-run makes.
+  local plan
+  plan=$(box "$ws" --dry-run --json 2>/dev/null)
+  if printf '%s' "$plan" | jq -e --arg t "$tier" '.backend.tier == $t' >/dev/null 2>&1; then
+    pass "--dry-run --json selects the $tier tier"
+  else
+    bad "--dry-run --json did not select the $tier tier"
+    printf '%s\n' "$plan" | head -n 20 | sed 's/^/         | /'
+    return 0
+  fi
+  if printf '%s' "$plan" | jq -e '[.masks.entries[].path] | any(endswith(".env"))' >/dev/null 2>&1; then
+    pass "the plan publishes .env as masked"
+  else
+    bad "the plan does not list .env in the mask set"
+  fi
+  if printf '%s' "$plan" | jq -e '.policy.mode == "proxy" and (.policy.allow | index("github.com"))' >/dev/null 2>&1; then
+    pass "the plan resolves the github bundle into the allowlist"
+  else
+    bad "the plan's egress policy is not the one configured"
+  fi
+
+  local mode
+  mode=$(printf '%s' "$plan" | jq -r '.mask_mode')
+  printf '         mask_mode resolved to "%s"\n' "$mode"
+
+  check "up: the box is created and started" 0 box "$ws" up
+
+  # Masking: the secret reads as empty from inside, and the file it must not
+  # touch is intact. Both halves matter -- a mask that hid everything would
+  # pass the first check alone.
+  check_out "the masked file reads as empty inside the box" "" \
+    box "$ws" -q run -- cat /workspace/.env
+  check_out "an unmasked file is readable inside the box" "hello" \
+    box "$ws" -q run -- cat /workspace/README
+  check_out "the secret is untouched on the host" "SECRET=hunter2" cat "$ws/.env"
+
+  # A secret created after the box started is the difference between the two
+  # mask modes, and the only place it can be tested is a live box.
+  printf 'PRIVATE KEY\n' > "$ws/late.key"
+  if [ "$mode" = filter ]; then
+    check_out "a secret created after start is masked (filter mode)" "" \
+      box "$ws" -q run -- cat /workspace/late.key
+  else
+    skip "mask_mode \"$mode\": a secret created after start is not expected to be masked"
+  fi
+
+  check "the workspace is writable from inside the box" 0 \
+    box "$ws" -q run -- sh -c 'echo written > /workspace/smoke.out'
+  check_out "what the box wrote is on the host" "written" cat "$ws/smoke.out"
+
+  # Egress: allowed reaches, denied does not, and the refusal is on the record.
+  check_out "an allowlisted host is reachable through the proxy" "200" \
+    box "$ws" -q run -- curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "$ALLOWED_URL"
+  local out rc
+  out=$(box "$ws" -q run -- curl -sS --max-time 30 -o /dev/null "$DENIED_URL" 2>&1); rc=$?
+  if [ "$rc" -ne 0 ]; then
+    pass "a host outside the allowlist is refused"
+  else
+    bad "a host outside the allowlist was reachable -- egress is not being enforced"
+  fi
+  if box "$ws" logs --proxy --denied 2>/dev/null | grep -q "${DENIED_URL#https://}"; then
+    pass "the refusal is in the proxy's audit log"
+  else
+    bad "the refusal is missing from the proxy's audit log"
+  fi
+
+  check "status reports the box" 0 box "$ws" -q status
+  check "down stops the box" 0 box "$ws" -q down
+  check "rm removes the box" 0 box "$ws" -q rm
+}
+
+main() {
+  command -v jq >/dev/null 2>&1 ||
+    { echo "agentbox-dev-smoke: jq is required" >&2; exit 1; }
+  docker version >/dev/null 2>&1 ||
+    { echo "agentbox-dev-smoke: no engine; run \`sudo agentbox-dev-up\` first" >&2; exit 1; }
+
+  SCRATCH=$(mktemp -d /tmp/agentbox-smoke.XXXXXX)
+  trap cleanup EXIT
+  resolve_binary
+
+  local tier
+  for tier in $TIERS; do
+    case "$tier" in
+      container | vm) run_tier "$tier" ;;
+      *) echo "agentbox-dev-smoke: unknown tier $tier" >&2; exit 64 ;;
+    esac
+  done
+
+  printf '\n== summary\n  %d passed, %d failed\n\n' "$PASS" "$FAIL"
+  [ "$FAIL" -eq 0 ]
+}
+
+main "$@"

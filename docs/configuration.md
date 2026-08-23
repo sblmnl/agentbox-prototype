@@ -54,6 +54,7 @@ Ranked keys, loosest value first:
 | `security.container.read_only_root` | `false` → `true` |
 | `security.container.no_new_privileges` | `false` → `true` |
 | `security.vm.guest_root` | `allow` → `deny` |
+| `security.vm.nested_docker` | `true` → `false` |
 
 Tightening is silent — a project asking for a stronger box is a project
 config doing its job. A flag both overrides the workspace value and clears

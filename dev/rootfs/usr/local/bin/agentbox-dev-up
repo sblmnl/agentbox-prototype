@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+# agentbox-dev-up -- bring up the nested container engine inside a dev box.
+#
+# The box is a Kata guest created with every capability and an open device
+# cgroup ([security.vm].nested_docker), which is what makes a second engine
+# legal here: it is confined to the guest. What it is not is automatic. There
+# is no init in the box -- pid 1 is `sleep infinity` -- and no host device node
+# was passed in, so the daemon, its storage, its cgroups and its device nodes
+# are this script's job.
+#
+#   agentbox-dev-up            start dockerd (idempotent) and register kata
+#   agentbox-dev-up --stop     stop it
+#   agentbox-dev-up --wait     block until a start already in flight finishes
+#
+# Normally nothing runs this by hand: agentbox-dev-init is the image's
+# ENTRYPOINT and calls it during box start. It stays idempotent and separately
+# runnable because that start is best-effort -- when it fails, this is what you
+# rerun to watch it fail properly.
+#
+# Everything it decides is reported by `agentbox-dev-doctor`.
+set -euo pipefail
+
+readonly STATE_DIR=/var/lib/agentbox-dev
+readonly LOG_DIR=/var/log/agentbox-dev
+readonly LOG=$LOG_DIR/dockerd.log
+readonly DOCKER_ROOT=/var/lib/docker
+readonly DOCKER_SOCK=/var/run/docker.sock
+readonly EXEC_ROOT=$STATE_DIR/exec
+readonly DISK=$STATE_DIR/docker.img
+
+# The readiness marker lives on the /run tmpfs, not in STATE_DIR, and that is
+# the whole point: /run is emptied on every box start, and so is everything
+# this script sets up. A marker that outlived a stop would claim an engine that
+# is not there.
+#
+# It exists because `docker start` returns once the entrypoint is running, not
+# once it has finished -- so an `agentbox claude` exec can land while dockerd
+# is still coming up. Racing that produces a confusing failure a few seconds
+# into a session; --wait is how anything that needs the engine avoids it.
+readonly RUN_DIR=/run/agentbox-dev
+readonly READY=$RUN_DIR/ready
+
+# The unprivileged user the box runs as; the socket is handed to it at the end.
+BOX_USER=${AGENTBOX_DEV_USER:-agent}
+# Size of the loop-backed image store, used only when /var/lib/docker sits on a
+# filesystem overlay2 refuses. Sparse: it costs what it holds.
+DISK_SIZE=${AGENTBOX_DEV_DOCKER_SIZE:-24G}
+
+say()  { printf 'agentbox-dev-up: %s\n' "$*" >&2; }
+warn() { printf 'agentbox-dev-up: warning: %s\n' "$*" >&2; }
+die()  { printf 'agentbox-dev-up: %s\n' "$*" >&2; exit 1; }
+
+# Root, or nothing: dockerd needs it, and so do the mounts below. sudo is
+# present only when the box was built with [security.vm].guest_root = "allow"
+# and [security].strip_setuid = false -- the second is easy to miss, because a
+# sudo whose setuid bit was stripped is installed, on PATH, and useless.
+require_root() {
+  [ "$(id -u)" -eq 0 ] && return 0
+  command -v sudo >/dev/null 2>&1 ||
+    die "must run as root, and this box has no sudo. The repository's agentbox.toml
+sets both of the keys that put one here; check it has not been trimmed:
+  [security.vm] guest_root = \"allow\"   and   [security] strip_setuid = false"
+  exec sudo -E "$0" "$@"
+}
+
+ensure_dirs() {
+  mkdir -p "$STATE_DIR" "$LOG_DIR" "$DOCKER_ROOT" "$EXEC_ROOT" /etc/docker
+  # World-readable: the box's unprivileged user is what waits on the marker,
+  # and it does not have root to read it with.
+  mkdir -p "$RUN_DIR" && chmod 0755 "$RUN_DIR"
+}
+
+# --wait blocks until an in-flight start finishes, for anything that needs the
+# engine and does not want to discover it half-built. Root is not required:
+# this only reads the marker.
+wait_ready() {
+  local budget=${AGENTBOX_DEV_WAIT:-120} i
+  for ((i = 0; i < budget; i++)); do
+    [ -e "$READY" ] && { say "engine ready"; return 0; }
+    engine_up && { say "engine answering (started outside this script)"; return 0; }
+    sleep 1
+  done
+  die "no engine after ${budget}s. If nothing is starting one, run: sudo agentbox-dev-up"
+}
+
+# /dev/fuse is what mask_mode "filter" (the Layer 3 share daemon) needs, and a
+# Kata guest does not always have the node even when the kernel has the driver.
+# Creating it needs CAP_MKNOD (in the box's --cap-add ALL) and a device cgroup
+# that permits the node (the box's `a *:* rwm` rule). Since the box is created
+# with no host devices passed in, this path is now the *only* way the node
+# appears -- it is not a fallback for a runtime that happened not to make one.
+ensure_fuse() {
+  [ -e /dev/fuse ] && return 0
+  modprobe fuse 2>/dev/null || true
+  if ! grep -qw fuse /proc/filesystems; then
+    warn "this guest kernel has no fuse support: mask_mode \"filter\" cannot be tested in this box (\"view\" still can)"
+    return 0
+  fi
+  mknod /dev/fuse c 10 229 && chmod 0666 /dev/fuse
+  say "created /dev/fuse"
+}
+
+# dockerd wants a writable cgroup2 hierarchy. In a privileged guest it is
+# usually already there; when it is not, mounting it is allowed.
+ensure_cgroups() {
+  if ! mountpoint -q /sys/fs/cgroup; then
+    mkdir -p /sys/fs/cgroup
+    mount -t cgroup2 none /sys/fs/cgroup ||
+      die "no cgroup2 hierarchy and mounting one failed; dockerd cannot start"
+    say "mounted cgroup2 at /sys/fs/cgroup"
+    return 0
+  fi
+  if grep -qE ' /sys/fs/cgroup [^ ]+ ro,' /proc/self/mounts; then
+    mount -o remount,rw /sys/fs/cgroup ||
+      die "/sys/fs/cgroup is read-only and could not be remounted read-write"
+    say "remounted /sys/fs/cgroup read-write"
+  fi
+}
+
+# Best-effort: a monolithic guest kernel answers "module not found" for things
+# it has built in, so a failure here proves nothing. The doctor tests the
+# capabilities themselves.
+load_modules() {
+  local m
+  for m in overlay br_netfilter ip_tables iptable_nat nf_nat veth loop; do
+    modprobe "$m" 2>/dev/null || true
+  done
+}
+
+# Ubuntu points iptables at the nft backend. If this guest kernel has no
+# nf_tables, every dockerd network operation fails with a message about
+# iptables rather than about the kernel; the legacy backend usually works
+# where nft does not.
+ensure_iptables_backend() {
+  iptables -t nat -L -n >/dev/null 2>&1 && return 0
+  if command -v update-alternatives >/dev/null 2>&1 &&
+     update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1; then
+    update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
+    if iptables -t nat -L -n >/dev/null 2>&1; then
+      say "switched iptables to the legacy backend (nft is unusable in this guest kernel)"
+      return 0
+    fi
+  fi
+  warn "iptables cannot reach the nat table; nested boxes will come up without working bridge networking"
+}
+
+# overlay2 needs a backing filesystem it supports, and the guest rootfs of a
+# Kata box is usually overlayfs -- which it does not. A loop-backed ext4 image
+# is the standard answer and keeps the fast storage driver; tmpfs and then the
+# vfs driver are the fallbacks, in that order, because each costs more than the
+# one before (memory, then disk and time).
+STORAGE_DRIVER=overlay2
+prepare_storage() {
+  if mountpoint -q "$DOCKER_ROOT"; then
+    say "image store already mounted at $DOCKER_ROOT"
+    return 0
+  fi
+  local fstype
+  fstype=$(stat -f -c %T "$DOCKER_ROOT")
+  case "$fstype" in
+    ext2/ext3 | xfs | btrfs | zfs)
+      say "image store on $fstype: overlay2 directly"
+      return 0
+      ;;
+  esac
+
+  if [ ! -f "$DISK" ]; then
+    truncate -s "$DISK_SIZE" "$DISK" && mkfs.ext4 -q -F "$DISK" 2>/dev/null || rm -f "$DISK"
+  fi
+  if [ -f "$DISK" ] && mount -o loop "$DISK" "$DOCKER_ROOT" 2>/dev/null; then
+    say "image store on a loop-backed ext4 image ($DISK, $DISK_SIZE sparse; $fstype cannot back overlay2)"
+    return 0
+  fi
+
+  if mount -t tmpfs -o "size=$DISK_SIZE" tmpfs "$DOCKER_ROOT" 2>/dev/null; then
+    warn "no loop devices in this guest: the image store is a tmpfs, so it costs memory and every nested image is lost when the box stops"
+    return 0
+  fi
+
+  STORAGE_DRIVER=vfs
+  warn "falling back to the vfs storage driver on $fstype: nested builds and pulls will be slow and use several times the disk"
+}
+
+# The default exec-root lives under /run, which agentbox mounts as a 16 MB
+# noexec tmpfs. Kata's shim keeps its sockets and sandbox state there; running
+# it out of space presents as a runtime that fails to create a sandbox.
+prepare_exec_root() {
+  mountpoint -q "$EXEC_ROOT" && return 0
+  mount -t tmpfs -o size=512m,mode=0711 tmpfs "$EXEC_ROOT" 2>/dev/null ||
+    warn "could not mount a tmpfs at $EXEC_ROOT; using it on the root filesystem instead"
+}
+
+write_daemon_json() {
+  cat > /etc/docker/daemon.json <<EOF
+{
+  "runtimes": {
+    "kata": { "runtimeType": "io.containerd.kata.v2" }
+  },
+  "storage-driver": "$STORAGE_DRIVER",
+  "exec-root": "$EXEC_ROOT",
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "16m", "max-file": "3" }
+}
+EOF
+}
+
+engine_up() { docker version --format '{{.Server.Version}}' >/dev/null 2>&1; }
+
+start_dockerd() {
+  if engine_up; then
+    say "engine already running"
+    return 0
+  fi
+  # Shim processes deliberately reparent to pid 1, and this box's pid 1 is
+  # `sleep infinity`, which reaps nothing: every nested box that goes away
+  # would leave a zombie behind for the life of the box. Starting the daemon
+  # as pid 1 of its own namespace, under a real reaper, is what keeps a long
+  # session of create/destroy cycles from running the box out of pids.
+  local -a launcher=()
+  if command -v unshare >/dev/null 2>&1 && command -v dumb-init >/dev/null 2>&1; then
+    launcher=(unshare --fork --pid --mount-proc dumb-init --)
+  else
+    warn "no unshare/dumb-init: nested container shims will leave zombies behind"
+  fi
+
+  say "starting dockerd (log: $LOG)"
+  # </dev/null matters: started from `agentbox run`, a daemon still holding
+  # the exec session's stdin keeps that session from ever finishing.
+  setsid "${launcher[@]}" dockerd \
+      --config-file /etc/docker/daemon.json \
+      --host "unix://$DOCKER_SOCK" \
+      </dev/null >>"$LOG" 2>&1 &
+
+  local i
+  for i in $(seq 1 60); do
+    engine_up && return 0
+    sleep 1
+  done
+  echo "--- last 40 lines of $LOG ---" >&2
+  tail -n 40 "$LOG" >&2 || true
+  die "dockerd did not come up within 60s"
+}
+
+# The box runs as an unprivileged user; without this every nested agentbox
+# command would need sudo, including the ones that must run unprivileged to
+# exercise the unprivileged code paths.
+share_socket() {
+  local uid gid
+  if ! uid=$(id -u "$BOX_USER" 2>/dev/null); then
+    warn "no user $BOX_USER in this box: leaving $DOCKER_SOCK owned by root"
+    return 0
+  fi
+  gid=$(id -g "$BOX_USER")
+  chown "root:$gid" "$DOCKER_SOCK"
+  chmod 0660 "$DOCKER_SOCK"
+  say "$DOCKER_SOCK is readable by $BOX_USER (uid $uid)"
+}
+
+# One thing this script deliberately does not write: a "proxies" block in the
+# box user's ~/.docker/config.json. It would make the docker CLI inject this
+# box's HTTP_PROXY into every container it creates -- including the nested
+# boxes -- overriding the proxy agentbox points at that box's own squid
+# sidecar. Egress tests would then pass by talking to the outer proxy, which
+# is the worst possible way for them to pass. dockerd gets the proxy through
+# its own environment instead (inherited from the box), which affects image
+# pulls only and reaches nothing inside a nested box.
+
+# The nested vm tier needs KVM in *this* box, which is not the same question
+# as whether the host has it; /proc/misc is the kernel's own answer.
+report_kvm() {
+  if [ -e /dev/kvm ] && grep -qw kvm /proc/misc; then
+    say "/dev/kvm is usable: the nested vm tier is available"
+  else
+    warn "no usable KVM in this box: nested boxes can only run at the container tier (see dev/README.md)"
+  fi
+}
+
+stop_dockerd() {
+  rm -f "$READY"
+  pkill -x dockerd 2>/dev/null || true
+  sleep 2
+  pkill -9 -x dockerd 2>/dev/null || true
+  say "stopped dockerd (mounts and the image store are left in place)"
+}
+
+main() {
+  case "${1:-}" in
+    --stop)
+      require_root "$@"
+      stop_dockerd
+      return 0
+      ;;
+    --wait)
+      wait_ready
+      return 0
+      ;;
+    "" | --start) ;;
+    *) die "usage: agentbox-dev-up [--start|--stop|--wait]" ;;
+  esac
+
+  require_root "$@"
+  ensure_dirs
+  # Claimed only at the end, so a rerun after a failed start does not have a
+  # marker from the previous attempt sitting under it.
+  rm -f "$READY"
+  ensure_fuse
+  ensure_cgroups
+  load_modules
+  ensure_iptables_backend
+  prepare_storage
+  prepare_exec_root
+  write_daemon_json
+  start_dockerd
+  share_socket
+  report_kvm
+  printf 'storage-driver=%s\n' "$STORAGE_DRIVER" > "$READY"
+  chmod 0644 "$READY"
+  say "ready -- run agentbox-dev-doctor for the full report"
+}
+
+main "$@"

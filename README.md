@@ -142,8 +142,8 @@ agentbox: backend vm (tier vm) | egress open | masking filter, 3 path(s) hidden
 Tightening is silent, because a project asking for a *stronger* box is a
 project config doing its job. The keys ranked this way are
 `security.min_isolation`, `network.mode`, `security.mask_mode`,
-`security.strip_setuid`, `workspace.readonly`, `security.vm.guest_root`, and
-the container hardening booleans. Egress allowlists are not ranked — a repo
+`security.strip_setuid`, `workspace.readonly`, `security.vm.guest_root`,
+`security.vm.nested_docker`, and the container hardening booleans. Egress allowlists are not ranked — a repo
 declaring the registries it needs is the normal case — so read
 `config --origin` if you want to know where a domain came from.
 

@@ -13,8 +13,7 @@ is missing.
 Check what any of them actually resolves to with:
 
 ```console
-$ agentbox config --origin      # every key, and the layer that set it
-$ agentbox --dry-run --json     # the full plan: masks, egress, backend, image
+$ agentbox status               # backend, tier, egress, masking, config drift
 ```
 
 ## Contents
@@ -38,7 +37,6 @@ What `agentbox init` scaffolds: a Dockerfile the project owns, and
 default-deny egress with the agent's own endpoints and GitHub.
 
 ```toml
-version = 1
 
 [image]
 dockerfile = "agentbox.dockerfile"
@@ -99,7 +97,6 @@ persistent volume that shadows the image, so a global install into it
 disappears the first time the box starts.
 
 ```toml
-version = 1
 
 [image]
 dockerfile = "agentbox.dockerfile"
@@ -149,7 +146,6 @@ the one you asked for. Without it a dependency dragging in the distro python
 is a silent version change.
 
 ```toml
-version = 1
 
 [image]
 dockerfile = "agentbox.dockerfile"
@@ -177,7 +173,6 @@ ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local
 ```
 
 ```toml
-version = 1
 
 [image]
 dockerfile = "agentbox.dockerfile"
@@ -207,7 +202,6 @@ ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 \
 ```
 
 ```toml
-version = 1
 
 [image]
 dockerfile = "agentbox.dockerfile"
@@ -223,7 +217,6 @@ No egress path exists at all: the box network is `--internal`, and no proxy
 is created. Use a prebuilt image so nothing needs fetching at build time.
 
 ```toml
-version = 1
 
 [image]
 ref = "registry.internal.example/agentbox/base:2026-06"
@@ -243,7 +236,6 @@ agentbox did not build it and does not reclaim it.
 Everything the vm tier can be asked to tighten.
 
 ```toml
-version = 1
 
 [security]
 min_isolation = "vm"
@@ -272,7 +264,6 @@ and names the reason.
 ## Private registry
 
 ```toml
-version = 1
 
 [image]
 dockerfile = "agentbox.dockerfile"   # its FROM names the internal mirror
@@ -305,7 +296,6 @@ Three mutually exclusive strategies, highest precedence first.
 nothing: `agentbox rm` never deletes an image you pinned.
 
 ```toml
-version = 1
 
 [image]
 ref = "ghcr.io/me/agentbox-base:2026-06"
@@ -322,7 +312,6 @@ tag is a digest of the file's contents: edit it and the next invocation
 rebuilds.
 
 ```toml
-version = 1
 
 [image]
 dockerfile = "docker/agentbox.dockerfile"
@@ -425,8 +414,9 @@ Two rules worth internalizing:
   `filter` mode they vanish and the build fails differently. Neither is what
   you want.
 
-Confirm what actually got masked before trusting it:
+Confirm what actually got masked before trusting it — `status` reports how
+many paths the mask set holds:
 
 ```console
-$ agentbox --dry-run --json | jq '.masks.entries[].path'
+$ agentbox status
 ```

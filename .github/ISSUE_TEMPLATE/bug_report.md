@@ -23,9 +23,9 @@ $ agentbox ...
 **Environment**
 
 ```console
-$ agentbox version --json
 $ agentbox status
 ```
 
-**Relevant output** (`agentbox --verbose ...`, `agentbox config --origin`,
-`agentbox --dry-run --json` as applicable)
+Plus the commit you built from, and your `agentbox.toml`.
+
+**Relevant output** (`agentbox --verbose ...` as applicable)

@@ -81,29 +81,22 @@ func (v *VMBackend) viewRoot(resourceName string) string {
 	return ViewRoot(v.StateRoot, resourceName)
 }
 
-// SetupShare constructs the share layer the guest will see.
+// SetupShare constructs the share layer the guest will see. Either mode puts
+// the enforcement point on the host, outside the guest, which is what makes
+// masking independent of guest privilege — a requirement once the guest may
+// have root.
 //
-// Under mask_mode "filter" (Layer 3) the view root is agentbox's own
-// share daemon: a filtering passthrough filesystem whose lookups evaluate
-// the mask patterns live, served to the guest by the runtime's virtiofsd.
-// Delivering it needs the same host privilege the Layer 0 view does;
-// failing to deliver an explicitly resolved filter mode is an error here,
-// never a silent downgrade — the daemon either mounts or the box does
-// not come up.
-//
-// Under "view": a host-side view — the tree bind-mounted privately with
-// the Layer 0 plan stacked on top — and the virtiofs share pointed at the
-// view. The enforcement point is then outside the guest, which is what
-// makes the masks independent of guest privilege and is a requirement
-// once the guest may have root. Building the view needs CAP_SYS_ADMIN on
-// the host; without it the plan is expressed as guest mounts instead,
-// which a guest root process could unmount — that degradation is warned
-// about, never silent.
+//   - "filter": agentbox's share daemon, a passthrough filesystem evaluating
+//     mask patterns live, served to the guest by the runtime's virtiofsd. It
+//     either mounts or the box does not come up; never a silent downgrade.
+//   - "view": the tree bind-mounted privately with the Layer 0 plan stacked
+//     on top. Needs CAP_SYS_ADMIN; without it the plan becomes guest mounts,
+//     which guest root could unmount, so that degradation is warned about.
 func (v *VMBackend) SetupShare(spec *BoxSpec) error {
 	spec.ShareRoot = spec.TreeRoot
 	if spec.MaskMode == "filter" {
 		if len(spec.MaskSources) == 0 {
-			// No pattern sources exist (e.g. --no-mask): nothing can ever
+			// No pattern sources exist: nothing can ever
 			// match, share the tree directly.
 			return nil
 		}
@@ -164,17 +157,14 @@ func (v *VMBackend) SetupShare(spec *BoxSpec) error {
 // therefore through a proxy enforcing the allowlist, and a tool that ignores
 // HTTPS_PROXY fails closed rather than reaching the internet.
 //
-// A Kata guest talks to its sidecar over an ordinary bridge, which was worth
-// establishing rather than assuming: it does work, but Docker's embedded DNS
-// resolver does not. Docker publishes it at 127.0.0.11 inside the network
-// namespace, and a VM guest's loopback is its own, so nothing in the box can
-// reach it and container names do not resolve. Everything below follows from
-// that: the sidecar is addressed by a pinned IP rather than by name, and open
-// mode carries its own resolv.conf.
+// A Kata guest reaches its sidecar over an ordinary bridge, but not Docker's
+// embedded DNS resolver: that lives at 127.0.0.11 in the network namespace,
+// and a VM guest's loopback is its own, so container names do not resolve.
+// Hence the pinned sidecar IP, and the generated resolv.conf in open mode.
 //
 // The subnet is allocated explicitly so a box never lands on one the engine
-// or another box already holds. 100.64.0.0/10 (RFC 6598) is carved for
-// exactly this kind of second-layer use and steers clear of host LANs.
+// or another box already holds. 100.64.0.0/10 (RFC 6598) is carved for this
+// kind of second-layer use and steers clear of host LANs.
 func (v *VMBackend) CreateNetwork(spec *BoxSpec) error {
 	proxyMode := spec.Policy != nil && spec.Policy.Mode == netpol.ModeProxy
 	openMode := spec.Policy != nil && spec.Policy.Mode == netpol.ModeOpen
@@ -228,12 +218,10 @@ func (v *VMBackend) CreateNetwork(spec *BoxSpec) error {
 }
 
 // proxyAddrIn returns the address the sidecar is pinned to within a box
-// bridge's subnet: host .2, because the engine holds .1 as the gateway.
-//
-// One implementation, shared by the path that allocates the subnet and the
-// path that recovers it from an existing network. Two would be free to
-// disagree, and a disagreement here is a box whose baked-in HTTPS_PROXY
-// points at an address nothing is listening on.
+// bridge's subnet: host .2, because the engine holds .1 as the gateway. It is
+// the single derivation, shared by the path that allocates the subnet and the
+// one that recovers it from an existing network — two that disagreed would
+// give the box a baked-in HTTPS_PROXY nothing is listening on.
 func proxyAddrIn(cidr string) (string, error) {
 	_, n, err := net.ParseCIDR(cidr)
 	if err != nil {
@@ -251,20 +239,16 @@ func proxyAddrIn(cidr string) (string, error) {
 }
 
 // resolveProxyAddr fills in spec.ProxyAddr when the caller did not create the
-// network on this invocation.
+// network on this invocation — every restart of an existing box, since
+// CreateNetwork runs only when the box is absent from the runtime.
 //
-// CreateNetwork is the only place the address is assigned, and ensureUp calls
-// it only when the box is absent from the runtime. Every restart of an
-// existing box therefore reaches Start with an empty ProxyAddr, and an empty
-// one is silently destructive twice over: createProxySidecar omits --ip and
-// lets the engine place the sidecar anywhere, while the guest's HTTPS_PROXY
-// was baked at create time and still names <subnet>.2 -- a box with a running
-// proxy it can never dial, whose every network call hangs with no error. The
-// reachability probe, meanwhile, dials /dev/tcp//3128 and reports a healthy
-// box as unreachable after burning the full probe grace.
+// An empty ProxyAddr is silently destructive: the sidecar is created without
+// --ip and lands anywhere, while the guest's HTTPS_PROXY was baked at create
+// time and still names <subnet>.2. The box then has a running proxy it can
+// never dial and every network call hangs with no error.
 //
-// The bridge itself is the authority, so read it back rather than persisting
-// a second copy that could drift from the network it describes.
+// The bridge is the authority, so read it back rather than persisting a
+// second copy that could drift from the network it describes.
 func (v *VMBackend) resolveProxyAddr(spec *BoxSpec) error {
 	if spec.ProxyAddr != "" {
 		return nil
@@ -338,18 +322,15 @@ var localSubnets = func() ([]*net.IPNet, error) {
 // allocateSubnet picks a free /24 for a box bridge and its .1 gateway.
 //
 // skip holds subnets this call already tried and lost. Excluding them is what
-// makes the retry terminate: re-surveying is not enough on its own, because
-// the survey can still be reporting the moment before the winner's network
-// appeared, and we would pick the same address forever.
+// makes the retry terminate: re-surveying alone can keep reporting the moment
+// before the winner's network appeared, and pick the same address forever.
 //
-// The engine's network list is not the whole picture. A subnet this machine
+// The engine's network list is not the whole picture — a subnet this machine
 // already sits on is just as taken, and claiming it installs a second
-// connected route for an address range that is already reachable -- the
-// engine accepts that happily and the box's egress then goes to a bridge
-// instead of to its gateway. Two machines land there: a host whose ISP hands
-// out 100.64.0.0/10 (it is carved for exactly that use too), and a box
-// running agentbox inside agentbox, whose own bridge came from this same
-// pool and is invisible to the nested engine's network list.
+// connected route, sending the box's egress to a bridge instead of its
+// gateway. Two hosts land there: one whose ISP hands out 100.64.0.0/10, and a
+// box running agentbox inside agentbox, whose own bridge came from this pool
+// and is invisible to the nested engine.
 func (v *VMBackend) allocateSubnet(skip map[string]bool) (subnet, gateway string, err error) {
 	used, err := v.usedSubnets()
 	if err != nil {
@@ -616,14 +597,10 @@ func (v *VMBackend) Start(spec *BoxSpec) error {
 }
 
 // confirmRunning checks that the guest is still up after `start` returned.
-//
-// Under this tier `start` exiting 0 proves only that the engine launched the
-// runtime; a hypervisor that aborts while bringing the guest up — no KVM
-// permission, an unsupported machine type, a rootfs the runtime cannot
-// convert — does so a moment later and out of band. What the user sees then
-// is the *next* command failing to enter a box the engine describes as
-// exited, with the actual panic sitting unread in the engine's log. Reading
-// the log here turns that into one named error at start.
+// Here `start` exiting 0 proves only that the engine launched the runtime; a
+// hypervisor that aborts while bringing the guest up does so a moment later
+// and out of band, leaving the *next* command to fail against a box the
+// engine calls exited. Reading the log here makes that one named error.
 func (v *VMBackend) confirmRunning(spec *BoxSpec) error {
 	st, err := v.Inspect(spec.ResourceName)
 	if err != nil {
@@ -652,18 +629,16 @@ func (v *VMBackend) logTail(name string) string {
 // actually open a connection to its proxy.
 //
 // It warns rather than failing: the policy is enforced at the sidecar, so an
-// unreachable proxy is a box with no egress, not a box with widened egress.
-// Failing closed here would let a transient engine hiccup take down work that
-// would otherwise have run. What it must not do is stay quiet — a box whose
-// every network call hangs is the most confusing failure this tier has.
+// unreachable proxy is a box with no egress, not one with widened egress.
+// What it must not do is stay quiet — a box whose every network call hangs is
+// the most confusing failure this tier has.
 func (v *VMBackend) probeProxyReach(spec *BoxSpec) {
-	// bash, not sh: /dev/tcp is a bash builtin, and the box's /bin/sh is dash
-	// on a Debian-family base, where it is not a real path and the probe would
-	// report every healthy box as unreachable.
+	// bash, not sh: /dev/tcp is a bash builtin and the box's /bin/sh is dash,
+	// where the probe would report every healthy box as unreachable.
 	//
-	// exit 127 is "bash is not in this image" -- a custom [image].ref need not
-	// carry it. That is a probe we could not run, not a box that cannot reach
-	// its proxy, and the two must not produce the same message.
+	// exit 127 is "bash is not in this image", which a custom [image].ref need
+	// not carry: a probe we could not run, not a box that cannot reach its
+	// proxy, and the two must not produce the same message.
 	const probeMissing = 127
 	deadline := time.Now().Add(v.probeGrace)
 	for {

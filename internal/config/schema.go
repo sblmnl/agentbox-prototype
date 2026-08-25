@@ -41,8 +41,6 @@ type keySpec struct {
 // schema maps dotted key paths to their spec. A "*" component matches any
 // single key (the one open key set is [variables]).
 var schema = map[string]keySpec{
-	"version": {kind: kInt},
-
 	"box.default_command": {kind: kCommand},
 
 	"workspace.mount":    {kind: kString},
@@ -104,41 +102,6 @@ var schema = map[string]keySpec{
 var reservedTables = map[string]string{
 	"variables.passthrough": "[variables.passthrough] is a table, not a variable: " +
 		"write `names = [\"HOME\", \"..\"]` under it to forward host variables by name",
-}
-
-// removedKeys names the tables and keys agentbox used to own and no longer
-// does, mapped to the one sentence that migrates them.
-//
-// They are hard errors like any other unknown key -- a config asking for a
-// toolchain nobody installs is a box that is missing it -- but a bare "unknown
-// key" would read as a typo, and the fix is not a spelling correction. Each of
-// these was a thing agentbox installed *into* the image, which stopped being
-// agentbox's business the moment the image became the team's: the installers
-// only ever worked on the base images agentbox knew, and a project that
-// changed its base got a silently broken build from a key that still parsed.
-var removedKeys = map[string]string{
-	"box.idle_timeout": "nothing reaps an idle box, so the key described behavior agentbox does not have. " +
-		"It was required, which made every project state a duration that was then never read. " +
-		"`agentbox down` stops a box and keeps its home; `agentbox rm` discards it entirely",
-	"toolchains": "agentbox no longer installs language toolchains: install them in your own image. " +
-		"`agentbox init` writes an agentbox.dockerfile you own -- add the toolchain there and set [image].dockerfile, " +
-		"or point [image].ref at an image that already has it",
-	"agents": "agentbox no longer installs agents: install the agent in your own image. " +
-		"`agentbox init` writes an agentbox.dockerfile you own -- add the agent there and set [image].dockerfile, " +
-		"or point [image].ref at an image that already has it. " +
-		"egress for an agent is a separate question: name its endpoints in [network].allow",
-	"security.strip_setuid": "the setuid strip is part of the image, and the image is yours: " +
-		"the agentbox.dockerfile `agentbox init` scaffolds carries the line for you to keep or delete",
-	"network.bundles": "agentbox ships no curated domain sets. A bundle granted egress this project never wrote " +
-		"down, to a list only agentbox could keep current, and the entries that aged worst were wildcards " +
-		"(one release put \".blob.core.windows.net\" -- every Azure storage account there is -- in a bundle " +
-		"named \"nuget\"). List the domains this project actually needs in [network].allow; " +
-		"`agentbox logs --denied` shows what a tool asked for and did not get",
-	"image.base": "agentbox composes no image: there is nothing to layer onto a base. " +
-		"Put the base in the FROM line of the agentbox.dockerfile you own (`agentbox init` writes one), " +
-		"or point [image].ref at an image you built elsewhere",
-	"image.packages": "agentbox composes no image: install packages in your own agentbox.dockerfile " +
-		"(`agentbox init` writes one to start from)",
 }
 
 // scopedLeafOwner maps a bare backend-specific key name to the scoped table
@@ -292,12 +255,8 @@ func walkTree(tree map[string]any, prefix string, errs *[]error) {
 			continue
 		}
 
-		// Unknown key. Distinguish a removal, a reserved table and a scope
-		// violation from a typo.
-		if why, gone := removedKeys[path]; gone {
-			*errs = append(*errs, fmt.Errorf("%s: removed in this release -- %s", path, why))
-			continue
-		}
+		// Unknown key. Distinguish a reserved table and a scope violation
+		// from a typo.
 		if why, reserved := reservedTables[path]; reserved {
 			*errs = append(*errs, fmt.Errorf("%s: %s", path, why))
 			continue

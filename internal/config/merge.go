@@ -1,7 +1,6 @@
 package config
 
 import (
-	"sort"
 	"strings"
 )
 
@@ -13,7 +12,9 @@ import (
 //	"!value"  removes an inherited element equal to "value"
 //
 // Origin tracking records, per dotted key, the name of the layer that
-// supplied the final value (`config --origin`).
+// supplied the final value. It is what resolves a relative
+// [image].dockerfile against the config file that named it, and what the
+// weakening warnings quote when a workspace layer loosens a ranked key.
 
 type Merged struct {
 	Tree   map[string]any
@@ -68,9 +69,8 @@ func mergeTables(dst, src map[string]any, prefix, layer string, origin map[strin
 			// Arrays append, so attribution is a chain rather than a winner:
 			// every layer that put something in (or took something out with
 			// "!entry") is named, in application order. Naming only the last
-			// one would credit a repository with an allowlist half of which
-			// came from the user's own config, and `config --origin` is how
-			// "who granted this egress?" gets answered.
+			// would credit a repository with an allowlist half of which came
+			// from the user's own config.
 			cur, seen := origin[path]
 			if contributed && seen {
 				origin[path] = cur + "," + layer
@@ -119,16 +119,6 @@ func mergeArrays(inherited, src []any) ([]any, bool) {
 		out = append(out, el)
 	}
 	return out, changed
-}
-
-// FlattenOrigins returns sorted "key = value  (layer)" rows for --origin.
-func (m *Merged) FlattenOrigins() []string {
-	keys := make([]string, 0, len(m.Origin))
-	for k := range m.Origin {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 // Lookup returns the value at a dotted path, or nil.

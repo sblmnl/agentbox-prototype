@@ -29,13 +29,12 @@ model explicitly places out of scope.
 
 Please **do not open a public issue** for vulnerabilities. Use GitHub's
 private vulnerability reporting ("Report a vulnerability" under the
-Security tab of the repository). Include the agentbox version
-(`agentbox version --json`), backend and runtime, a minimal reproduction,
-and what boundary was crossed.
+Security tab of the repository). Include the commit you built from, the
+output of `agentbox status`, the backend and runtime, a minimal
+reproduction, and what boundary was crossed.
 
 You can expect an acknowledgement within 7 days. Please allow up to 90 days
-for a fix before public disclosure; we will credit reporters in the release
-notes unless you prefer otherwise.
+for a fix before public disclosure.
 
 ## Supported versions
 

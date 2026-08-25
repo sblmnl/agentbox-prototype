@@ -18,8 +18,8 @@ isolation tiers are **not** equivalent.
 
 The accurate claim is narrower: the blast radius of an agent mistake is
 reduced to one workspace tree and one egress allowlist, both inspectable
-beforehand (`agentbox --dry-run --json`, `config --origin`) and
-logged after (`logs --denied`). That is what makes skipping interactive
+beforehand (`agentbox status`, and the config file itself) and logged
+after (`agentbox logs --denied`). That is what makes skipping interactive
 approval a defensible engineering decision rather than a reckless one. It is
 not the same claim as safety, and the two tiers do not reduce that radius
 equally.
@@ -289,18 +289,18 @@ responsible:
 $ agentbox
 warning: security.min_isolation: /src/myproject/agentbox.toml lowered this
   from "vm" to "container" (~/.config/agentbox/config.toml set "vm"); the
-  workspace value is in effect -- pass --min-isolation to override it
+  workspace value is in effect
 ```
 
 Tightening is silent, because a project asking for a stronger box is a
-project config doing its job. A flag overrides the workspace value and
-clears the warning, because a flag is typed by the person at the prompt.
-The ranked keys are listed in [configuration.md](configuration.md#when-the-workspace-layer-weakens-something).
+project config doing its job. No flag silences the warning, because no flag
+reaches the key. The ranked keys are listed in
+[configuration.md](configuration.md#when-the-workspace-layer-weakens-something).
 
-This replaces the trust/TOFU mechanism an earlier design used. Trust existed
-to gate host-side code execution; with hooks and host mounts absent from the
-schema, there is nothing left for it to gate, and a prompt that must be
-answered before the tool will run is a prompt people learn to dismiss.
+There is no trust prompt or TOFU gate. Trust would exist to gate host-side
+code execution; with hooks and host mounts absent from the schema there is
+nothing for it to gate, and a prompt that must be answered before the tool
+will run is a prompt people learn to dismiss.
 
 ## No silent divergence
 
@@ -309,16 +309,15 @@ must be loud:
 
 1. Every invocation that starts a box prints the backend, tier, egress mode
    and mask mode in force; `status` prints the same on demand.
-2. `version` names each unavailable backend and why.
+2. An exit-69 refusal names each unavailable backend and why.
 3. This property table ships in the documentation (`agentbox-security(7)`
    and here), not buried in code.
 4. Backend-specific keys are scope-checked **statically** — a
    `[security.container]` key at the wrong level fails identically on every
    machine, regardless of which backend is active.
 5. `min_isolation` is honored without downgrade. Neither silent nor warned
-   downgrade occurs; lowering requires `--force-isolation`, which is
-   recorded in the box's metadata, flagged by `status`, and warned about on
-   every invocation.
+   downgrade occurs, and there is no flag that lowers it: the floor moves
+   only when the config does.
 6. A workspace config that weakens a ranked security key warns on every
    invocation, naming the key and both values.
 

@@ -8,18 +8,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/sblmnl/agentbox/internal/backend"
 	"github.com/sblmnl/agentbox/internal/config"
 	"github.com/sblmnl/agentbox/internal/identity"
 	"github.com/sblmnl/agentbox/internal/state"
 	"github.com/sblmnl/agentbox/internal/workspace"
-)
-
-// Version identifiers (`version`).
-const (
-	ToolVersion = "0.0.1-dev"
 )
 
 // sysexits.h codes used for agentbox's own failures.
@@ -53,24 +47,11 @@ func Softwaref(format string, a ...any) *ExitError {
 
 // Options mirrors the global flags.
 type Options struct {
-	Directory      string // -C
-	Workspace      string // -w
-	ConfigFile     string // -c
-	Backend        string // -b
-	MinIsolation   string
-	ForceIsolation string
-	Env            []string // -e KEY=VAL
-	EnvPassthrough []string // -E KEY
-	NetworkMode    string
-	Rebuild        bool
-	Recreate       bool
-	Root           bool // --root: exec as uid 0 inside the box
-	NoMask         bool
-	DryRun         bool
-	JSON           bool
-	Quiet          bool
-	Verbose        bool
-	Timeout        int
+	Workspace string // -w
+	Rebuild   bool
+	Recreate  bool
+	Quiet     bool
+	Verbose   bool
 
 	// Test seams.
 	StateRoot     string
@@ -95,14 +76,10 @@ type Ctx struct {
 	warnedPlan bool
 }
 
-// emitPlanWarnings prints a plan's warnings to stderr.
-//
-// Every command that builds a plan calls this, not just the one that creates
-// the box. Warnings about a plan describe the box you are about to enter --
-// a mask mode that fell back to a weaker one, an agent whose egress is open
-// but which was never installed -- and a warning that fires only on the
-// invocation that happened to create the box is a warning the user will
-// almost never see, because the interesting edits come afterwards.
+// emitPlanWarnings prints a plan's warnings to stderr. Every command that
+// builds a plan calls it: a plan's warnings describe the box you are about to
+// enter, so firing them only on the invocation that created it would hide
+// them from every invocation that follows.
 func (c *Ctx) emitPlanWarnings(p *Plan) {
 	if c.warnedPlan {
 		return
@@ -114,13 +91,9 @@ func (c *Ctx) emitPlanWarnings(p *Plan) {
 }
 
 // ResolveForInit builds a context with no configuration at all: workspace
-// detection and nothing else.
-//
-// `agentbox init` is the command that *produces* a configuration, so it cannot
-// require one. It also cannot require a valid one -- a project upgrading from
-// a release whose keys have since been removed has a file that no longer
-// loads, and the error telling it so points at `agentbox init`. Loading the
-// config there would close that loop with no way out.
+// detection and nothing else. `init` is the command that produces a
+// configuration, so requiring a loadable one would close the loop on the
+// project most in need of it.
 func ResolveForInit(opts *Options) (*Ctx, error) {
 	stderr := opts.Stderr
 	if stderr == nil {
@@ -142,12 +115,9 @@ func ResolveForInit(opts *Options) (*Ctx, error) {
 }
 
 func detectWorkspace(opts *Options) (startDir, root string, err error) {
-	startDir = opts.Directory
-	if startDir == "" {
-		startDir, err = os.Getwd()
-		if err != nil {
-			return "", "", Softwaref("getwd: %v", err)
-		}
+	startDir, err = os.Getwd()
+	if err != nil {
+		return "", "", Softwaref("getwd: %v", err)
 	}
 	ws, err := workspace.Detect(startDir, opts.Workspace)
 	if err != nil {
@@ -160,9 +130,9 @@ func detectWorkspace(opts *Options) (startDir, root string, err error) {
 	return startDir, real, nil
 }
 
-// Resolve builds the context: workspace detection, configuration load, flag
-// overlay, and the completeness check that makes every value the box runs
-// under something someone wrote.
+// Resolve builds the context: workspace detection, configuration load, and
+// the completeness check that makes every value the box runs under something
+// someone wrote.
 func Resolve(opts *Options) (*Ctx, error) {
 	stderr := opts.Stderr
 	if stderr == nil {
@@ -173,69 +143,18 @@ func Resolve(opts *Options) (*Ctx, error) {
 		return nil, err
 	}
 
-	res, err := config.Load(config.LoadOptions{
-		WorkspaceRoot: real,
-		ConfigFile:    opts.ConfigFile,
-	})
+	res, err := config.Load(config.LoadOptions{WorkspaceRoot: real})
 	if err != nil {
 		return nil, asConfigErr(err)
 	}
 
-	// Flag overlay.
-	flags := map[string]any{}
-	if opts.NetworkMode != "" {
-		setPath(flags, "network.mode", opts.NetworkMode)
-	}
-	if opts.MinIsolation != "" {
-		// MAY raise the floor, MUST NOT lower it.
-		cur := res.Config.Security.MinIsolation
-		if cur == "vm" && opts.MinIsolation == "container" {
-			return nil, Usagef("--min-isolation may raise the isolation floor but not lower it (config declares %q); lowering requires --force-isolation", cur)
-		}
-		setPath(flags, "security.min_isolation", opts.MinIsolation)
-	}
-	// --min-isolation reaches the enum through the flags config layer;
-	// --force-isolation does not go through config at all, so its value is
-	// checked here. Unvalidated it ranked as "container" for anything that was
-	// not exactly "vm", which meant `--force-isolation VM` -- or a typo --
-	// silently lowered the floor and froze the misspelling into box metadata.
-	// Lowering the floor is the one thing that may never happen quietly.
-	if opts.ForceIsolation != "" {
-		switch opts.ForceIsolation {
-		case string(backend.TierContainer), string(backend.TierVM):
-		default:
-			return nil, Usagef("--force-isolation expects %q or %q, got %q",
-				backend.TierContainer, backend.TierVM, opts.ForceIsolation)
-		}
-	}
-	if opts.Backend != "" {
-		setPath(flags, "security.backend", opts.Backend)
-	}
-	for _, kv := range opts.Env {
-		i := strings.IndexByte(kv, '=')
-		if i <= 0 {
-			return nil, Usagef("--env expects KEY=VAL, got %q", kv)
-		}
-		setPath(flags, "variables."+kv[:i], kv[i+1:])
-	}
-	if len(flags) > 0 {
-		if err := res.ApplyFlags(flags); err != nil {
-			return nil, asConfigErr(err)
-		}
-	}
-
-	// After the flag layer, because a flag is as explicit as a file: the
-	// person at the prompt typed it. Before anything reads res.Config, because
-	// nothing downstream substitutes a value for a key that is missing.
+	// Before anything reads res.Config: nothing downstream substitutes a
+	// value for a key no layer set.
 	if err := res.RequireComplete(); err != nil {
 		return nil, asConfigErr(err)
 	}
 
 	if opts.Verbose {
-		// Which files actually participated, in application order. With three
-		// layers and no defaults, "where did this value come from?" is
-		// answerable from the file list plus `config --origin`, and the file
-		// list is the half nothing else prints.
 		if len(res.Files) == 0 {
 			fmt.Fprintln(stderr, "config: no configuration file was read for this workspace")
 		}
@@ -245,9 +164,6 @@ func Resolve(opts *Options) (*Ctx, error) {
 	}
 	for _, w := range res.Warnings {
 		fmt.Fprintln(stderr, "warning: "+w)
-	}
-	if opts.NoMask {
-		fmt.Fprintln(stderr, "warning: --no-mask: secret masking is DISABLED for this invocation; every file in the tree is readable from the box")
 	}
 	if res.Config.Network.Mode == "open" {
 		fmt.Fprintln(stderr, "warning: network mode \"open\": the box has ordinary network access; the egress allowlist and audit trail do not apply")
@@ -270,23 +186,6 @@ func asConfigErr(err error) error {
 		return &ExitError{Code: ExConfig, Msg: se.Error()}
 	}
 	return &ExitError{Code: ExConfig, Msg: err.Error()}
-}
-
-func setPath(tree map[string]any, path string, val any) {
-	parts := strings.Split(path, ".")
-	cur := tree
-	for i, p := range parts {
-		if i == len(parts)-1 {
-			cur[p] = val
-			return
-		}
-		next, ok := cur[p].(map[string]any)
-		if !ok {
-			next = map[string]any{}
-			cur[p] = next
-		}
-		cur = next
-	}
 }
 
 // ConfigDigest hashes the effective merged tree for drift detection.

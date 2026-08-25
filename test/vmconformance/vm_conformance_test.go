@@ -14,7 +14,6 @@ package vmconformance
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -55,30 +54,30 @@ func gate(t *testing.T) {
 	if os.Getenv("AGENTBOX_VM_CONFORMANCE") != "1" {
 		t.Skip("vm conformance requires AGENTBOX_VM_CONFORMANCE=1 (KVM + kata + root); CI must fail on this skip")
 	}
-	out, _, code := agentbox(t, t.TempDir(), "version", "--json")
-	if code != 0 {
-		t.Fatalf("agentbox version failed: %s", out)
-	}
-	var info struct {
-		Backends []struct {
-			Name      string `json:"name"`
-			Available bool   `json:"available"`
-			Reason    string `json:"reason"`
-		} `json:"backends"`
-	}
-	if err := json.Unmarshal([]byte(out), &info); err != nil {
-		t.Fatalf("version --json: %v\n%s", err, out)
-	}
-	for _, av := range info.Backends {
-		if av.Name == "vm" {
-			if !av.Available {
-				t.Fatalf("AGENTBOX_VM_CONFORMANCE=1 but the vm backend is unavailable: %s", av.Reason)
-			}
+	gateOnce.Do(func() {
+		// The precondition is not "a probe says vm is available" but "a
+		// vm-tier box can actually be created and entered", so prove it once
+		// by doing it. Exit 69 is the floor refusal, which names what is
+		// missing.
+		dir := ws(t, baseConfig, nil)
+		out, stderr, code := agentbox(t, dir, "echo", "vm-tier-ok")
+		if code == 69 {
+			gateErr = fmt.Sprintf("AGENTBOX_VM_CONFORMANCE=1 but no backend meets the vm floor: %s", stderr)
 			return
 		}
+		if code != 0 || !strings.Contains(out, "vm-tier-ok") {
+			gateErr = fmt.Sprintf("could not create a vm-tier box: exit %d\n%s\n%s", code, out, stderr)
+		}
+	})
+	if gateErr != "" {
+		t.Fatal(gateErr)
 	}
-	t.Fatal("no vm backend in probe output")
 }
+
+var (
+	gateOnce sync.Once
+	gateErr  string
+)
 
 // ws creates a conformance workspace with its own state root, so guests and
 // listeners cannot leak across tests, and registers teardown.
@@ -112,7 +111,7 @@ var stateRoots = map[string]string{}
 // the exit code — which must be the in-guest code verbatim.
 func agentbox(t *testing.T, workspace string, args ...string) (string, string, int) {
 	t.Helper()
-	full := append([]string{"-C", workspace}, args...)
+	full := append([]string{"-w", workspace}, args...)
 	cmd := exec.Command(agentboxBin, full...)
 	root := stateRoots[workspace]
 	if root == "" {
@@ -133,7 +132,7 @@ func agentbox(t *testing.T, workspace string, args ...string) (string, string, i
 	return stdout.String(), stderr.String(), code
 }
 
-const baseConfig = `version = 1
+const baseConfig = `
 [image]
 ref = "ubuntu:24.04"
 [security]
@@ -145,7 +144,7 @@ mode = "off"
 func TestExitCodeFidelity(t *testing.T) {
 	gate(t)
 	dir := ws(t, baseConfig, nil)
-	_, _, code := agentbox(t, dir, "run", "sh", "-c", "exit 42")
+	_, _, code := agentbox(t, dir, "sh", "-c", "exit 42")
 	if code != 42 {
 		t.Fatalf("in-guest exit 42 must surface verbatim, got %d", code)
 	}
@@ -157,14 +156,14 @@ func TestMaskSurvivesGuestRoot(t *testing.T) {
 		".agentignore": ".env\n",
 		".env":         "SECRET=exfiltrate-me\n",
 	})
-	out, _, code := agentbox(t, dir, "run", "--root", "sh", "-c", "cat /workspace/.env; true")
+	out, _, code := agentbox(t, dir, "sudo", "sh", "-c", "cat /workspace/.env; true")
 	if code != 0 {
 		t.Fatalf("exec failed: %d", code)
 	}
 	if strings.Contains(out, "exfiltrate-me") {
 		t.Fatal("masked file readable as guest root")
 	}
-	out, _, _ = agentbox(t, dir, "run", "--root", "sh", "-c",
+	out, _, _ = agentbox(t, dir, "sudo", "sh", "-c",
 		"umount /workspace/.env 2>&1; umount -l /workspace/.env 2>&1; cat /workspace/.env; ls /workspace")
 	if strings.Contains(out, "exfiltrate-me") {
 		t.Fatal("guest root reached masked content after unmount attempts")
@@ -173,7 +172,7 @@ func TestMaskSurvivesGuestRoot(t *testing.T) {
 
 func TestEgressFailsClosed(t *testing.T) {
 	gate(t)
-	dir := ws(t, `version = 1
+	dir := ws(t, `
 [image]
 ref = "ubuntu:24.04"
 [security]
@@ -183,13 +182,13 @@ mode = "proxy"
 allow = ["api.anthropic.com"]
 `, nil)
 	// Raw IP, no DNS involved: must have no route.
-	out, _, _ := agentbox(t, dir, "run", "bash", "-c",
+	out, _, _ := agentbox(t, dir, "bash", "-c",
 		"timeout 15 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null && echo REACHED || echo BLOCKED")
 	if !strings.Contains(out, "BLOCKED") {
 		t.Fatal("raw IP egress must be blocked by topology, not policy")
 	}
 	// Unset proxy variables: a tool ignoring HTTPS_PROXY must still fail.
-	out, _, _ = agentbox(t, dir, "run", "bash", "-c",
+	out, _, _ = agentbox(t, dir, "bash", "-c",
 		"unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy; timeout 15 bash -c 'exec 3<>/dev/tcp/api.anthropic.com/443' 2>/dev/null && echo REACHED || echo BLOCKED")
 	if !strings.Contains(out, "BLOCKED") {
 		t.Fatal("egress with proxy variables unset must fail closed")
@@ -211,7 +210,7 @@ func TestConcurrentGuests(t *testing.T) {
 		wg.Add(1)
 		go func(name, dir string) {
 			defer wg.Done()
-			out, _, code := agentbox(t, dir, "run", "sh", "-c", "uname -r; hostname")
+			out, _, code := agentbox(t, dir, "sh", "-c", "uname -r; hostname")
 			mu.Lock()
 			defer mu.Unlock()
 			if code != 0 {
@@ -233,7 +232,7 @@ func TestConcurrentGuests(t *testing.T) {
 		t.Fatalf("down alpha: %s", errOut)
 	}
 	time.Sleep(2 * time.Second)
-	if out, _, code := agentbox(t, beta, "run", "echo", "still-alive"); code != 0 || !strings.Contains(out, "still-alive") {
+	if out, _, code := agentbox(t, beta, "echo", "still-alive"); code != 0 || !strings.Contains(out, "still-alive") {
 		t.Fatalf("beta disturbed by taking alpha down: code %d, out %q", code, out)
 	}
 }
@@ -244,7 +243,7 @@ func TestConcurrentGuests(t *testing.T) {
 // failure to deliver it must fail the box, never downgrade.
 func TestFilterModeGuarantees(t *testing.T) {
 	gate(t)
-	filterConfig := `version = 1
+	filterConfig := `
 [image]
 ref = "ubuntu:24.04"
 [security]
@@ -270,7 +269,7 @@ mode = "off"
 	// attempts: a failed `cat /workspace/.env` prints the path back in its
 	// error message, so a naive substring check over the combined output
 	// reports a perfectly masked box as leaking.
-	out, _, _ := agentbox(t, dir, "run", "--root", "sh", "-c", "ls -a /workspace")
+	out, _, _ := agentbox(t, dir, "sudo", "sh", "-c", "ls -a /workspace")
 	for _, name := range []string{".env", "secrets"} {
 		if slices.Contains(strings.Fields(out), name) {
 			t.Fatalf("masked name %q must be absent from listings, got:\n%s", name, out)
@@ -280,7 +279,7 @@ mode = "off"
 		t.Fatalf("unmasked files must still be listed, got:\n%s", out)
 	}
 
-	out, _, _ = agentbox(t, dir, "run", "--root", "sh", "-c",
+	out, _, _ = agentbox(t, dir, "sudo", "sh", "-c",
 		"cat /workspace/.env 2>&1; cat /workspace/secrets/token 2>&1; true")
 	if strings.Contains(out, "exfiltrate-me") || strings.Contains(out, "tok\n") {
 		t.Fatalf("masked content readable through the filtered share:\n%s", out)
@@ -291,14 +290,14 @@ mode = "off"
 	if err := os.WriteFile(filepath.Join(dir, "late-key.pem"), []byte("PRIVATE"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, _, _ = agentbox(t, dir, "run", "sh", "-c",
+	out, _, _ = agentbox(t, dir, "sh", "-c",
 		"test -e /workspace/late-key.pem && echo VISIBLE || echo MASKED")
 	if !strings.Contains(out, "MASKED") {
 		t.Fatal("a file created after box start must be masked under filter mode")
 	}
 
 	// Writes to masked names fail loudly and never reach the host.
-	out, _, _ = agentbox(t, dir, "run", "sh", "-c",
+	out, _, _ = agentbox(t, dir, "sh", "-c",
 		"echo leak > /workspace/.env 2>&1 && echo WROTE || echo REFUSED")
 	if !strings.Contains(out, "REFUSED") {
 		t.Fatal("creating a masked name must be refused")
@@ -309,39 +308,27 @@ mode = "off"
 
 	// Guarantee: no tmpfs size cap anywhere in the masked view — a
 	// large write to an unmasked path passes straight through.
-	out, stderr, code := agentbox(t, dir, "run", "sh", "-c",
+	out, stderr, code := agentbox(t, dir, "sh", "-c",
 		"dd if=/dev/zero of=/workspace/big.bin bs=1M count=8 2>&1 && echo OK")
 	if code != 0 || !strings.Contains(out, "OK") {
 		t.Fatalf("large write through the filtered share failed:\n%s", out)
 	}
 
-	// The host-side view of the mask set must agree with what the guest
-	// actually sees, which the checks above established directly. `--dry-run`
-	// is where that view is published now that `masks` is gone, so assert the
-	// two describe the same thing rather than trusting them separately.
-	out, stderr, code = agentbox(t, dir, "--dry-run", "--json")
+	// What agentbox reports must agree with what the guest actually sees,
+	// which the checks above established directly. `status` is where that
+	// report lives, so assert the two describe the same box rather than
+	// trusting them separately.
+	out, stderr, code = agentbox(t, dir, "status")
 	if code != 0 {
-		t.Fatalf("--dry-run failed: %d\n%s\n%s", code, out, stderr)
+		t.Fatalf("status failed: %d\n%s\n%s", code, out, stderr)
 	}
-	var plan struct {
-		MaskMode string `json:"mask_mode"`
-		Masks    struct {
-			Entries []struct {
-				Path string `json:"path"`
-			} `json:"entries"`
-		} `json:"masks"`
+	if !strings.Contains(out, "masking:     filter") {
+		t.Fatalf("status does not report filter mode:\n%s", out)
 	}
-	if err := json.Unmarshal([]byte(out[strings.Index(out, "{"):]), &plan); err != nil {
-		t.Fatalf("--dry-run did not emit a parseable plan: %v\n%s", err, out)
-	}
-	if plan.MaskMode != "filter" {
-		t.Fatalf("mask_mode = %q, want filter", plan.MaskMode)
-	}
-	var masked []string
-	for _, e := range plan.Masks.Entries {
-		masked = append(masked, e.Path)
-	}
-	if !slices.Contains(masked, ".env") {
-		t.Fatalf(".env is hidden from the guest but absent from the published mask set %v", masked)
+	// .env is hidden from the guest, so the reported mask set must be
+	// non-empty: "0 path(s) hidden" alongside a guest that cannot read .env
+	// would mean the report and the enforcement disagree.
+	if strings.Contains(out, "(0 path(s) hidden)") {
+		t.Fatalf("status reports an empty mask set while the guest is masked:\n%s", out)
 	}
 }

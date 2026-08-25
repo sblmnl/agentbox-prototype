@@ -38,9 +38,6 @@ func engineExec(runner func(args ...string) *exec.Cmd, name string, es ExecSpec)
 	if es.TTY {
 		args = append(args, "-t")
 	}
-	if es.Root {
-		args = append(args, "--user", "0:0")
-	}
 	if es.Workdir != "" {
 		args = append(args, "--workdir", es.Workdir)
 	}

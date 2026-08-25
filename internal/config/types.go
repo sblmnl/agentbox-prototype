@@ -10,8 +10,6 @@ import (
 // Config is the effective merged configuration, decoded from the merged tree.
 // There are no field defaults: see Decode and required.go.
 type Config struct {
-	Version int
-
 	Box struct {
 		DefaultCommand []string
 	}
@@ -78,7 +76,6 @@ type Config struct {
 func Decode(tree map[string]any) (*Config, error) {
 	c := &Config{}
 	g := getter{tree}
-	c.Version = g.i("version", 0)
 
 	c.Box.DefaultCommand = g.list("box.default_command")
 
@@ -125,13 +122,6 @@ func Decode(tree map[string]any) (*Config, error) {
 	delete(c.Variables, "passthrough")
 	c.Passthrough = g.list("variables.passthrough.names")
 
-	// An absent version is a missing required key, reported with every other
-	// missing key by RequireComplete rather than as a parse failure here --
-	// otherwise an empty configuration would fail with one line about `version`
-	// and say nothing about the twenty-odd keys the user also has to write.
-	if c.Version != 0 && c.Version != 1 {
-		return nil, fmt.Errorf("version: unsupported config version %d (this release supports version = 1)", c.Version)
-	}
 	// A universal refusal, documented as one in agentbox-security(7): agentbox
 	// will not construct a box with an unconfined seccomp profile, whichever
 	// layer asked for it. Unfiltered syscalls make the rest of the container

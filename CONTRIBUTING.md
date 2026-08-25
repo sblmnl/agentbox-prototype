@@ -51,7 +51,7 @@ default box and there is no `-c` to pass:
 
 ```console
 $ make dev-image            # on the host, once; nothing publishes the tag
-$ agentbox shell
+$ agentbox bash -l
 $ agentbox-dev-doctor && agentbox-dev-smoke
 ```
 

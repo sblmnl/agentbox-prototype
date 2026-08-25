@@ -111,7 +111,6 @@ type BoxSpec struct {
 type ExecSpec struct {
 	Argv    []string
 	TTY     bool
-	Root    bool // --root
 	Workdir string
 	Env     map[string]string
 }
@@ -301,9 +300,8 @@ func pickVMRuntime(configured []string) string {
 
 // SelectionInput carries the backend-selection inputs.
 type SelectionInput struct {
-	Floor          Tier   // from min_isolation and --min-isolation
-	ForcedTier     Tier   // --force-isolation; empty if unset
-	RequestedName  string // --backend or [security].backend; empty = auto
+	Floor          Tier   // from [security].min_isolation
+	RequestedName  string // [security].backend; empty = auto
 	Availabilities []Availability
 }
 
@@ -326,11 +324,6 @@ func (e *ErrNoBackend) Error() string {
 // frozen into that box's meta.json.
 func Select(in SelectionInput) (Availability, error) {
 	floor := in.Floor
-	if in.ForcedTier != "" {
-		// --force-isolation lowers the floor deliberately; the caller
-		// records the override and warns on every invocation.
-		floor = in.ForcedTier
-	}
 
 	var survivors []Availability
 	var details []string

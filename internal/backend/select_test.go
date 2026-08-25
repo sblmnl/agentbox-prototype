@@ -58,16 +58,19 @@ func TestRequestedBackendHonored(t *testing.T) {
 	}
 }
 
-func TestForceIsolationLowersFloor(t *testing.T) {
-	av, err := Select(SelectionInput{
-		Floor: TierVM, ForcedTier: TierContainer,
+// Nothing lowers the floor. A vm-floor project on a host with no VM runtime
+// is a refusal, not a quiet drop to the container tier: there is no CLI
+// override left that could turn this into a weaker box.
+func TestFloorIsNeverLowered(t *testing.T) {
+	_, err := Select(SelectionInput{
+		Floor:          TierVM,
 		Availabilities: avail(true, false),
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("a vm floor with no vm backend must refuse, not select the container tier")
 	}
-	if av.Name != "container" {
-		t.Errorf("forced selection: got %s", av.Name)
+	if _, ok := err.(*ErrNoBackend); !ok {
+		t.Fatalf("want *ErrNoBackend, got %T: %v", err, err)
 	}
 }
 

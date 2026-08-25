@@ -223,12 +223,10 @@ func hardenedSpec(t *testing.T) *BoxSpec {
 	return s
 }
 
-// [security.container] is six required keys. They used to be decoded, ranked
-// for weakening warnings, and then read by nothing: Create hardcoded its own
-// flags. A config that states a boundary the box does not have is worse than
-// no key at all -- and the cap_add warning, which said added capabilities
-// weaken the boundary while the capabilities were discarded, was the opposite
-// of the truth.
+// [security.container] is six required keys, and every one of them has to
+// reach the engine. A config that states a boundary the box does not have is
+// worse than no key at all: the cap_add warning would say added capabilities
+// weaken the boundary while the capabilities were being discarded.
 func TestContainerHardeningComesFromTheConfig(t *testing.T) {
 	fake := &fakeEngine{}
 	c := testContainer(fake)

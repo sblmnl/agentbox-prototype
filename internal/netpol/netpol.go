@@ -3,11 +3,9 @@
 //
 // There is no bundle registry and no curated domain set. agentbox does not
 // know, and will not guess, which endpoints a third-party tool needs: a
-// shipped list is a list someone has to keep current, it grants egress the
-// project never wrote down, and the entries that age worst are the wildcards
-// (one release shipped ".blob.core.windows.net" -- every Azure storage
-// account in existence -- inside a bundle named "nuget"). Every domain a box
-// may reach is written in that project's own [network].allow.
+// shipped list is one someone has to keep current, and it grants egress the
+// project never wrote down. Every domain a box may reach is written in that
+// project's own [network].allow.
 package netpol
 
 import (
@@ -25,9 +23,8 @@ const (
 	ModeOpen  = "open"  // ordinary network access; warns every invocation
 )
 
-// Policy is the evaluated egress policy for one box. The JSON tags matter:
-// `--dry-run --json` is how the egress policy is inspected, so its shape is
-// part of the documented contract.
+// Policy is the evaluated egress policy for one box. It is serialized into
+// the box's spec.json, so the JSON tags are load-bearing.
 type Policy struct {
 	Mode  string   `json:"mode"`
 	Allow []string `json:"allow"` // effective allow set, normalized and sorted
@@ -36,8 +33,7 @@ type Policy struct {
 }
 
 // Resolve validates and normalizes the configured entries. IP literals and
-// CIDR are unsupported in this release and MUST error rather than be silently
-// dropped.
+// CIDR are unsupported and MUST error rather than be silently dropped.
 //
 // audit is passed in rather than defaulted: [network].audit is a required key,
 // and a policy that switched the audit trail on because nobody said otherwise
@@ -72,10 +68,10 @@ func Resolve(mode string, allow, deny []string, audit bool) (*Policy, error) {
 func checkEntry(d string) error {
 	host := strings.TrimPrefix(d, ".")
 	if ip := net.ParseIP(host); ip != nil {
-		return fmt.Errorf("allowlist entry %q: IP literals are not supported in this release; use a domain (refusing to drop the entry silently)", d)
+		return fmt.Errorf("allowlist entry %q: IP literals are not supported; use a domain (refusing to drop the entry silently)", d)
 	}
 	if _, _, err := net.ParseCIDR(host); err == nil {
-		return fmt.Errorf("allowlist entry %q: CIDR ranges are not supported in this release; use a domain (refusing to drop the entry silently)", d)
+		return fmt.Errorf("allowlist entry %q: CIDR ranges are not supported; use a domain (refusing to drop the entry silently)", d)
 	}
 	if host == "" || strings.ContainsAny(host, " /:") {
 		return fmt.Errorf("allowlist entry %q: not a valid domain", d)
@@ -132,11 +128,10 @@ func ProxyEnv(proxyURL string) map[string]string {
 // including denials, no caching, client-identifying headers stripped, and
 // idle/request timeouts long enough for streamed model responses.
 //
-// It returns an error rather than a best-effort file. A squid.conf squid
+// It returns an error rather than a best-effort file: a squid.conf squid
 // refuses to parse is a sidecar that exits FATAL before it binds, and every
 // request from the box then fails in a way that reads like a network fault
-// rather than a dead proxy -- so a value that cannot be rendered has to stop
-// the box being created, not travel into its configuration.
+// rather than a dead proxy.
 func (p *Policy) SquidConfig(listenPort int, readTimeout, requestTimeout string) (string, error) {
 	read, err := squidDuration("network.proxy.read_timeout", readTimeout)
 	if err != nil {
@@ -201,11 +196,10 @@ http_access deny CONNECT !SSL_ports
 
 // squidDuration renders a config duration as a squid time specification.
 //
-// Squid takes "<number> <unit>" and nothing else, so a compound duration has
-// to be reduced to a single unit rather than have its suffix swapped: the
-// schema accepts "1h30m", and pattern-matching the trailing "m" turned that
-// into "read_timeout 1h30 minutes". Seconds are the one unit every accepted
-// value reduces to exactly.
+// Squid takes "<number> <unit>" and nothing else, so a compound duration must
+// be reduced to a single unit rather than have its suffix swapped: the schema
+// accepts "1h30m", and swapping the trailing "m" yields "1h30 minutes", which
+// squid rejects. Seconds are the one unit every accepted value reduces to.
 func squidDuration(key, d string) (string, error) {
 	d = strings.TrimSpace(d)
 	if d == "" {

@@ -1,4 +1,4 @@
-.TH AGENTBOX 1 "2026-08-10" "agentbox 0.0.1-dev" "User Commands"
+.TH AGENTBOX 1 "2026-08-23" "agentbox" "User Commands"
 .SH NAME
 agentbox \- run an agentic coding tool in an isolated per-project environment
 .SH SYNOPSIS
@@ -34,26 +34,24 @@ free.
 The first non-flag argument is
 .I interpreted:
 if it names a reserved subcommand it dispatches to that subcommand;
-otherwise the whole argument list is a command to run inside the box.
+otherwise the whole argument list is a command to run inside the box, and its
+exit code is returned verbatim.
 .B \-\-
-forces the in-box interpretation. When an argument matches a reserved
-subcommand but is not in first position, agentbox prints a note to stderr
-suggesting
-.BR \-\- .
+forces the in-box interpretation, which is how a command whose name collides
+with a subcommand is reached.
 .PP
-The reserved set is closed and documented:
+The reserved set is closed and deliberately small \(em every name in it is a
+name the box cannot have:
 .PP
 .RS
-run shell up down status logs build config init rm version help
+up down status logs init rm
 .RE
+.PP
+A bare
+.B agentbox
+with no arguments runs
+.BR [box].default_command .
 .SH SUBCOMMANDS
-.TP
-.BR run " \fICOMMAND\fR [\fIARGS\fR...]"
-Run a command in the box, creating and starting it if necessary. The
-command's exit code is returned verbatim.
-.TP
-.B shell
-Open an interactive shell in the box.
 .TP
 .B up
 Create and start the box without running anything in it.
@@ -88,16 +86,6 @@ filters it to refused requests;
 .BR \-f / \-\-follow
 follows.
 .TP
-.B build
-Build or rebuild the image.
-.B \-\-no\-cache
-discards cached layers.
-.TP
-.B config
-Print the effective merged configuration.
-.B \-\-origin
-annotates each key with the layer that set it.
-.TP
 .B init
 Scaffold
 .BR agentbox.toml ,
@@ -115,58 +103,15 @@ is also the only command that runs without a configuration at all \(em it loads
 none, so the project whose config is missing or no longer valid is exactly the
 one it still works for. This is the only command that writes to the workspace,
 and only on explicit invocation.
-.TP
-.B version
-Print the agentbox version and each backend's availability.
-.TP
-.B help
-Print usage.
 .SH GLOBAL FLAGS
-.TP
-.BI \-C " DIR" "\fR, \fP" \-\-directory " DIR"
-Resolve the workspace as if invoked from
-.IR DIR .
+The flag set is small on purpose. Everything the box runs under \(em its
+image, isolation floor, egress policy, resource limits, masking and
+environment \(em is stated in a configuration file rather than passed at the
+prompt, so that the file is the whole story and a reviewer can read it. There
+is no flag that weakens an enforced property.
 .TP
 .BI \-w " DIR" "\fR, \fP" \-\-workspace " DIR"
 Override workspace-root detection.
-.TP
-.BI \-c " FILE" "\fR, \fP" \-\-config " FILE"
-Use
-.I FILE
-as the workspace configuration layer, replacing any
-.B agentbox.toml
-found.
-.TP
-.BI \-b " NAME" "\fR, \fP" \-\-backend " NAME"
-Select a backend
-.RB ( container " or " vm ).
-A backend below the isolation floor is never selected.
-.TP
-.BI \-\-min\-isolation " TIER"
-Raise the isolation floor for this invocation. May raise but never lower;
-lowering requires
-.BR \-\-force\-isolation .
-.TP
-.BI \-\-force\-isolation " TIER"
-Run below the project's declared isolation floor.
-TIER is
-.B container
-or
-.BR vm ;
-anything else is a usage error, because a value that ranked as the weaker tier
-by accident would lower the floor without saying so. Lowering is recorded in
-the box's metadata and warned about on every subsequent invocation; a TIER at or
-above the floor simply raises it and is not recorded.
-.TP
-.BI \-e " KEY=VAL" "\fR, \fP" \-\-env " KEY=VAL"
-Set an environment variable inside the box.
-.TP
-.BI \-E " KEY" "\fR, \fP" \-\-env\-passthrough " KEY"
-Forward a host environment variable into the box by name.
-.TP
-.BI \-\-network " MODE"
-Override the egress mode:
-.BR off ", " proxy ", or " open .
 .TP
 .B \-\-rebuild
 Rebuild the image before starting, whether or not the box already exists. A box
@@ -175,47 +120,13 @@ on the image it was created from until
 .B \-\-recreate
 replaces it; agentbox says so when that happens. For a pinned
 .B [image].ref
-there is nothing to build and agentbox refuses rather than doing nothing. Use
-.B agentbox build \-\-no\-cache
-to rebuild without the layer cache.
+there is nothing to build and agentbox refuses rather than doing nothing.
 .TP
 .B \-\-recreate
 Recreate the box from current configuration, keeping its persistent home.
-.TP
-.B \-\-root
-Run as uid 0 inside the box. Under the container tier this is uid 0 with
-every capability dropped, and masking then relies on the guest lacking
-CAP_SYS_ADMIN; agentbox warns when it applies.
-.IP
-Accepted after
-.B run
-and
-.B shell
-as well as before, but only ahead of the command:
-.B agentbox run \-\-root mytool
-runs mytool as root, while
-.B agentbox run mytool \-\-root
-passes
-.B \-\-root
-to mytool. Use
-.B \-\-
-to end agentbox's flags where the command's own first argument looks like
-one.
-.TP
-.B \-\-no\-mask
-Disable secret masking for this invocation. Warns loudly. There is no
-configuration key for this: turning masking off should require saying so at
-the prompt, every time.
-.TP
-.B \-\-dry\-run
-Print the full plan and change nothing. Building a plan never creates or
-starts anything, so this is the same plan the enacting commands use.
-.TP
-.B \-\-json
-Machine-readable output where supported. With
-.B \-\-dry\-run
-this is the inspection surface: it publishes the complete mask set, the
-resolved egress policy, and the selected backend.
+This is also the only thing that re\-selects a backend: selection is frozen
+at creation, so a box is otherwise always enacted through the backend it was
+created on.
 .TP
 .BR \-q ", " \-\-quiet
 Suppress non-essential diagnostics.
@@ -226,9 +137,7 @@ Print additional diagnostics.
 The workspace root is the nearest ancestor directory containing a version
 control root or an
 .B agentbox.toml
-\(em searched upward from the current directory, or from
-.B \-C
-when given, and overridden entirely by
+\(em searched upward from the current directory, and overridden entirely by
 .BR \-w .
 The resolved real path is what identifies the box, so two symlinks to one
 directory address the same box.

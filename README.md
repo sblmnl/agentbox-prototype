@@ -79,20 +79,22 @@ $ git clone https://github.com/sblmnl/agentbox && cd agentbox && sudo make insta
 $ cd ~/src/myapp
 $ agentbox init                  # scaffold agentbox.toml + agentbox.dockerfile + .agentignore
 $ $EDITOR agentbox.dockerfile    # add your toolchain and your agent
-$ agentbox --dry-run             # the full plan: masks, egress, backend
+$ agentbox up                    # build the image and start the box
 $ agentbox claude                # run your agent in the box
 ```
 
 Useful from day one:
 
 ```console
-$ agentbox --dry-run --json      # the plan as JSON: every mask, every allowed domain
-$ agentbox config --origin       # every key, annotated with the layer that set it
 $ agentbox status                # backend, tier, egress, masking, config drift
 $ agentbox logs --denied         # what did the agent try to reach?
 $ agentbox down                  # stop and remove the box; keep its home
 $ agentbox rm                    # remove the box and everything it holds
 ```
+
+Any command that is not one of those six runs *inside* the box, so
+`agentbox claude`, `agentbox make test` and `agentbox bash -l` all work. Use
+`--` for a command whose name collides: `agentbox -- status`.
 
 `down` and `rm` differ in what survives. `down` removes the guest and its
 networks but keeps the box's persistent home and identity, so `agentbox`
@@ -109,16 +111,15 @@ Build steps and runtime setup for each tier are in
 
 ## Configuration
 
-`agentbox.toml` is committed, reviewable, and layered (user → workspace →
-flags), with `config --origin` attribution and static validation — unknown keys
-and backend-scoped keys in the wrong place are hard errors on every machine,
-not just where they would apply. There is no defaults layer beneath those
-three: a required key nobody set is an error listing every key that is missing,
-and `agentbox init` writes a complete file to start from.
+`agentbox.toml` is committed, reviewable, and layered (user → workspace), with
+static validation — unknown keys and backend-scoped keys in the wrong place
+are hard errors on every machine, not just where they would apply. There is no
+defaults layer beneath those two and no flag layer above them: a required key
+nobody set is an error listing every key that is missing, and `agentbox init`
+writes a complete file to start from. Every value the box runs under is in a
+file somebody can review.
 
 ```toml
-version = 1
-
 [image]
 dockerfile = "agentbox.dockerfile"   # yours; `agentbox init` writes a baseline
 
@@ -137,11 +138,10 @@ Python, Go, .NET, monorepos, air-gapped, VM tier, prebuilt images) are in
 
 ### The image is the project's
 
-There is no list of toolchains or agents agentbox knows how to install. There
-was, and it was a treadmill: every entry assumed a base image, a package
-manager and an upstream layout that the next project or the next release
-changed. What a box contains is a Dockerfile question, so it is answered in a
-Dockerfile:
+There is no list of toolchains or agents agentbox knows how to install. Such a
+list is a treadmill: every entry assumes a base image, a package manager and
+an upstream layout that the next project changes. What a box contains is a
+Dockerfile question, so it is answered in a Dockerfile:
 
 ```console
 $ agentbox init            # writes agentbox.dockerfile: the baseline, annotated
@@ -170,17 +170,18 @@ values, and the file responsible:
 $ agentbox
 warning: network.mode: /src/myproject/agentbox.toml lowered this from "proxy"
   to "open" (~/.config/agentbox/config.toml set "proxy"); the workspace value
-  is in effect -- pass --network to override it
+  is in effect
 agentbox: backend vm (tier vm) | egress open | masking filter, 3 path(s) hidden
 ```
 
-Tightening is silent, because a project asking for a *stronger* box is a
-project config doing its job. The keys ranked this way are
+There is no flag that silences this, because there is no flag that reaches the
+key: if you disagree with a repository's config, edit your own layer or the
+repository's. Tightening is silent, because a project asking for a *stronger*
+box is a project config doing its job. The keys ranked this way are
 `security.min_isolation`, `network.mode`, `security.mask_mode`,
-`workspace.readonly`, `security.vm.guest_root`,
-`security.vm.nested_docker`, and the container hardening booleans. Egress allowlists are not ranked — a repo
-declaring the registries it needs is the normal case — so read
-`config --origin` if you want to know where a domain came from.
+`workspace.readonly`, `security.vm.guest_root`, `security.vm.nested_docker`,
+and the container hardening booleans. Egress allowlists are not ranked — a
+repo declaring the registries it needs is the normal case.
 
 ## Security model, honestly
 
@@ -191,8 +192,8 @@ difference hide:
 
 - A project declares the weakest tier it accepts (`min_isolation`); if no
   available backend meets it, agentbox exits 69 naming what is missing.
-  **No silent downgrade, no warned downgrade** — lowering the floor requires
-  `--force-isolation`, which is recorded and warned on every invocation.
+  **No silent downgrade, no warned downgrade, and no override** — there is no
+  flag that lowers the floor. Change the config or fix the host.
 - Backend-specific settings are scoped (`[security.container]`,
   `[security.vm]`) and statically validated everywhere.
 - `status`, and the banner printed whenever a box starts, always show the
@@ -209,21 +210,19 @@ or prompt-injected agents, malicious install scripts, accidental
 destruction outside the workspace; **out of scope** — kernel/runtime escape
 under the container tier, hypervisor escape, determined targeted attackers.
 
-## Status and roadmap
+## Status
 
-agentbox is pre-release. Current version: `0.0.1-dev` — nothing has been
-published yet, and the config schema may still change.
-
-Versioning is [SemVer](https://semver.org/); what the version number
-promises and how each release is checked for breaking changes is documented
-in [docs/versioning.md](docs/versioning.md).
+agentbox has never been released. Nothing is published, there is no version
+number that means anything, and there is no compatibility promise: the CLI
+and the config schema change whenever a better shape turns up. Do not build
+anything on top of this yet.
 
 | Area | Status |
 |---|---|
 | CLI contract: dispatch, `--`, sysexits, signal forwarding, verbatim exit codes | ✅ |
 | Identity: workspace detection, one box per workspace root | ✅ |
-| Config: 3 layers, `--origin`, static backend-scope validation, loud weakening | ✅ |
-| Isolation floor: exit 69, no downgrade, `--force-isolation` recorded + warned | ✅ |
+| Config: 2 layers, static backend-scope validation, loud weakening | ✅ |
+| Isolation floor: exit 69, no downgrade, no override | ✅ |
 | Image: the project's own Dockerfile or `[image].ref`, builds keyed on file + build args | ✅ |
 | Config: no defaults layer; required keys reported together, `init` writes them | ✅ |
 | Masking: shared gitignore matcher, per-box Layer-0 plan, `mask_mode` | ✅ |
@@ -260,8 +259,8 @@ Deviations, honestly stated:
   (containers/crun#2090). Rather than offer a runtime that parses, selects,
   creates a box and then cannot be used, agentbox does not offer it — and
   says so when podman is the only thing installed. There is likewise no
-  `hypervisor` or `runtime` configuration key; offering a choice agentbox
-  cannot honor is what made that mess.
+  `hypervisor` or `runtime` configuration key: offering a choice agentbox
+  cannot honor produces exactly that failure.
 - **A Kata guest cannot use Docker's embedded DNS.** The resolver lives at
   127.0.0.11 inside the network namespace, and a VM guest's loopback is its
   own, so container names do not resolve. The vm tier therefore addresses

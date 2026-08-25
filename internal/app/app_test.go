@@ -17,7 +17,7 @@ import (
 // as the *user* layer, which is how a real user with a global config sees it:
 // agentbox has no defaults, so without something like this every test would
 // have to carry two dozen keys it does not care about.
-const testUserConfig = `version = 1
+const testUserConfig = `
 
 [box]
 default_command = ["bash", "-l"]
@@ -104,7 +104,6 @@ func testEnv(t *testing.T, wsFiles map[string]string, avail []backend.Availabili
 	}
 	t.Cleanup(func() { nullf.Close() })
 	opts := &Options{
-		Directory:     ws,
 		Workspace:     ws,
 		StateRoot:     stateRoot,
 		Availabilties: avail,
@@ -172,7 +171,7 @@ func noBackends() []backend.Availability {
 }
 
 func TestVMAutoSelection(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, bothTiers())
+	opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, bothTiers())
 	c, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -198,7 +197,7 @@ func TestVMMaskModeHonesty(t *testing.T) {
 
 	t.Run("seam unavailable: auto falls back to view with a warning", func(t *testing.T) {
 		setSeam(t, false, "not running as root")
-		opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, bothTiers())
+		opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, bothTiers())
 		c, err := Resolve(opts)
 		if err != nil {
 			t.Fatal(err)
@@ -224,7 +223,7 @@ func TestVMMaskModeHonesty(t *testing.T) {
 	t.Run("seam unavailable: explicit filter is a config error, not a downgrade", func(t *testing.T) {
 		setSeam(t, false, "not running as root")
 		opts, _ := testEnv(t, map[string]string{
-			"agentbox.toml": "version = 1\n[security]\nmask_mode = \"filter\"\n",
+			"agentbox.toml": "[security]\nmask_mode = \"filter\"\n",
 		}, bothTiers())
 		c, err := Resolve(opts)
 		if err != nil {
@@ -239,7 +238,7 @@ func TestVMMaskModeHonesty(t *testing.T) {
 
 	t.Run("seam available: auto resolves to filter, silently is fine (an upgrade)", func(t *testing.T) {
 		setSeam(t, true, "")
-		opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, bothTiers())
+		opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, bothTiers())
 		c, err := Resolve(opts)
 		if err != nil {
 			t.Fatal(err)
@@ -256,7 +255,7 @@ func TestVMMaskModeHonesty(t *testing.T) {
 	t.Run("explicit filter under the container tier stays an error", func(t *testing.T) {
 		setSeam(t, true, "")
 		opts, _ := testEnv(t, map[string]string{
-			"agentbox.toml": "version = 1\n[security]\nmask_mode = \"filter\"\nbackend = \"container\"\n",
+			"agentbox.toml": "[security]\nmask_mode = \"filter\"\nbackend = \"container\"\n",
 		}, bothTiers())
 		c, err := Resolve(opts)
 		if err != nil {
@@ -271,9 +270,8 @@ func TestVMMaskModeHonesty(t *testing.T) {
 }
 
 // Both tiers run the same squid sidecar against the same generated
-// configuration. The vm tier used to reach a host daemon over vsock instead;
-// what makes the sidecar workable is that a Kata guest can reach a sibling
-// container by IP, which it can, so the two tiers no longer differ here.
+// configuration. What makes one topology serve both is that a Kata guest can
+// reach a sibling container by IP.
 func TestProxyTopologyIsSharedAcrossTiers(t *testing.T) {
 	for _, avail := range []struct {
 		name  string
@@ -284,7 +282,7 @@ func TestProxyTopologyIsSharedAcrossTiers(t *testing.T) {
 	} {
 		t.Run(avail.name, func(t *testing.T) {
 			opts, _ := testEnv(t, map[string]string{
-				"agentbox.toml": "version = 1\n[network]\nmode = \"proxy\"\n",
+				"agentbox.toml": "[network]\nmode = \"proxy\"\n",
 			}, avail.avail)
 			c, err := Resolve(opts)
 			if err != nil {
@@ -308,7 +306,7 @@ func TestProxyTopologyIsSharedAcrossTiers(t *testing.T) {
 
 func TestIsolationFloorExit69(t *testing.T) {
 	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[security]\nmin_isolation = \"vm\"\n",
+		"agentbox.toml": "[security]\nmin_isolation = \"vm\"\n",
 	}, containerOnly())
 	c, err := Resolve(opts)
 	if err != nil {
@@ -328,45 +326,31 @@ func TestIsolationFloorExit69(t *testing.T) {
 	}
 }
 
-func TestMinIsolationCannotLower(t *testing.T) {
+// The isolation floor is declared in the config and nothing on the command
+// line can lower it. A vm-floor project on a container-only host refuses, and
+// keeps refusing: there is no escape hatch to reach for.
+func TestNoFlagCanLowerTheFloor(t *testing.T) {
 	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[security]\nmin_isolation = \"vm\"\n",
+		"agentbox.toml": "[security]\nmin_isolation = \"vm\"\n",
 	}, containerOnly())
-	opts.MinIsolation = "container"
-	_, err := Resolve(opts)
-	ee, ok := err.(*ExitError)
-	if !ok || ee.Code != ExUsage {
-		t.Fatalf("lowering the floor via --min-isolation must be a usage error, got %v", err)
-	}
-}
-
-// --force-isolation is the only way below the floor, and it must be recorded
-// on the box so every later invocation can warn about it.
-func TestForceIsolationIsRecorded(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[security]\nmin_isolation = \"vm\"\n",
-	}, containerOnly())
-	opts.ForceIsolation = "container"
 	c, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta, err := c.createBox()
-	if err != nil {
-		t.Fatal(err)
+	_, err = c.createBox()
+	ee, ok := err.(*ExitError)
+	if !ok || ee.Code != ExUnavailable {
+		t.Fatalf("an unsatisfiable floor must be exit %d, got %v", ExUnavailable, err)
 	}
-	if meta.ForceIsolation != "container" {
-		t.Errorf("force_isolation must be frozen into box metadata, got %q", meta.ForceIsolation)
-	}
-	if meta.Tier != "container" {
-		t.Errorf("forced tier not applied, got %q", meta.Tier)
+	if c.Store.BoxExists(c.Key) {
+		t.Error("no box may be recorded when the floor cannot be met")
 	}
 }
 
 // Two invocations racing to create the workspace's box must converge on one
 // box, not two half-built ones.
 func TestConcurrentCreation(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
 
 	var wg sync.WaitGroup
 	errs := make([]error, 4)
@@ -400,7 +384,7 @@ func TestConcurrentCreation(t *testing.T) {
 
 func TestDriftDetection(t *testing.T) {
 	opts, ws := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[network]\nmode = \"proxy\"\n",
+		"agentbox.toml": "[network]\nmode = \"proxy\"\n",
 	}, containerOnly())
 	c, err := Resolve(opts)
 	if err != nil {
@@ -415,7 +399,7 @@ func TestDriftDetection(t *testing.T) {
 	}
 	// Change the workspace config; digest must move.
 	if err := os.WriteFile(filepath.Join(ws, "agentbox.toml"),
-		[]byte("version = 1\n[network]\nmode = \"off\"\n"), 0o644); err != nil {
+		[]byte("[network]\nmode = \"off\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	c2, err := Resolve(opts)
@@ -432,7 +416,7 @@ func TestDriftDetection(t *testing.T) {
 // a state directory.
 func TestInterWorkspaceSeparation(t *testing.T) {
 	files := map[string]string{
-		"agentbox.toml": "version = 1\n",
+		"agentbox.toml": "",
 		".agentignore":  ".env\n",
 		".env":          "S=1",
 	}
@@ -479,7 +463,7 @@ func TestInterWorkspaceSeparation(t *testing.T) {
 // Generated artifacts are reconstructible and carry provenance; the
 // workspace is never written during run-adjacent operations.
 func TestWorkspaceNotWritten(t *testing.T) {
-	opts, ws := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	opts, ws := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
 	before := listDir(t, ws)
 	c, err := Resolve(opts)
 	if err != nil {
@@ -515,7 +499,7 @@ func listDir(t *testing.T, dir string) string {
 // masking story rests on, so it is asserted end to end at the plan level.
 func TestMaskSetCoversIgnoredFiles(t *testing.T) {
 	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml":   "version = 1\n",
+		"agentbox.toml":   "",
 		".agentignore":    ".env\nsecrets/\n",
 		".env":            "TOKEN=1",
 		"secrets/key.pem": "x",
@@ -545,15 +529,14 @@ func TestMaskSetCoversIgnoredFiles(t *testing.T) {
 	}
 }
 
-// --no-mask empties the mask set, and must say so: it is the loudest
-// weakening the tool offers.
-func TestNoMaskIsEmptyAndWarns(t *testing.T) {
+// Masking is not optional. There is no flag that empties the mask set, so a
+// secret matched by the patterns is hidden on every invocation.
+func TestMaskingCannotBeDisabledFromTheCommandLine(t *testing.T) {
 	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n",
+		"agentbox.toml": "",
 		".agentignore":  ".env\n",
 		".env":          "TOKEN=1",
 	}, containerOnly())
-	opts.NoMask = true
 	c, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -562,17 +545,17 @@ func TestNoMaskIsEmptyAndWarns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.Masks.Entries) != 0 {
-		t.Errorf("--no-mask must empty the mask set, got %v", plan.Masks.Entries)
+	if len(plan.Masks.Entries) == 0 {
+		t.Fatal(".env matches the ignore file; it must be masked")
 	}
-	warned := false
-	for _, w := range plan.Warnings {
-		if strings.Contains(w, "no-mask") {
-			warned = true
+	var masked bool
+	for _, e := range plan.Masks.Entries {
+		if strings.HasSuffix(e.Path, ".env") {
+			masked = true
 		}
 	}
-	if !warned {
-		t.Errorf("--no-mask must warn; warnings: %v", plan.Warnings)
+	if !masked {
+		t.Errorf(".env is not in the mask set: %v", plan.Masks.Entries)
 	}
 }
 
@@ -598,7 +581,7 @@ func TestLockRecordsHolder(t *testing.T) {
 func TestMissingCommandHintPointsAtTheImage(t *testing.T) {
 	t.Run("project's own dockerfile", func(t *testing.T) {
 		opts, _ := testEnv(t, map[string]string{
-			"agentbox.toml":       "version = 1\n[image]\ndockerfile = \"agentbox.dockerfile\"\n",
+			"agentbox.toml":       "[image]\ndockerfile = \"agentbox.dockerfile\"\n",
 			"agentbox.dockerfile": "FROM ubuntu:26.04\n",
 		}, containerOnly())
 		c, err := Resolve(opts)
@@ -621,7 +604,7 @@ func TestMissingCommandHintPointsAtTheImage(t *testing.T) {
 
 	t.Run("pinned ref", func(t *testing.T) {
 		opts, _ := testEnv(t, map[string]string{
-			"agentbox.toml": "version = 1\n[image]\nref = \"ghcr.io/me/box:1\"\n",
+			"agentbox.toml": "[image]\nref = \"ghcr.io/me/box:1\"\n",
 		}, containerOnly())
 		c, err := Resolve(opts)
 		if err != nil {
@@ -640,7 +623,7 @@ func TestMissingCommandHintPointsAtTheImage(t *testing.T) {
 
 // An unrelated failure must not be dressed up as a missing binary.
 func TestMissingCommandHintIgnoresUnrelatedErrors(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
 	c, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -655,7 +638,7 @@ func TestMissingCommandHintIgnoresUnrelatedErrors(t *testing.T) {
 // that bash is missing from the box sends the user to rebuild an image over a
 // typo in their own build.
 func TestMissingCommandHintNeedsEngineEvidence(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
 	c, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -737,7 +720,7 @@ func TestInitKeepsAnExistingDockerfile(t *testing.T) {
 // it is the project's, and the file init would write is not what the project
 // chose -- and the key that connects the two is named rather than assumed.
 func TestInitAddsTheDockerfileToAnExistingProject(t *testing.T) {
-	const existing = "version = 1\n[network]\nmode = \"off\"\n[image]\nref = \"ghcr.io/me/box:1\"\n"
+	const existing = "[network]\nmode = \"off\"\n[image]\nref = \"ghcr.io/me/box:1\"\n"
 	opts, ws := testEnv(t, map[string]string{"agentbox.toml": existing}, containerOnly())
 	stderr := captureStderr(t, opts)
 	opts.Quiet = false // the notes are the output of this command
@@ -782,38 +765,36 @@ func stripLeadingComments(s string) string {
 }
 
 // A plan's warnings describe the box you are about to enter, so they must
-// reach the user on every invocation -- not only the one that happened to
-// create the box. Pinning [image].ref over a config that still names a
-// Dockerfile is the ordinary case: the box already exists by then, and under
-// the old plumbing the warning that the Dockerfile is ignored was computed and
-// then dropped.
+// reach the user on every invocation, not only the one that created the box.
+// Pinning [image].ref over a config that still names a Dockerfile is the
+// ordinary case: the box already exists by then.
 func TestPlanWarningsReachStderrOnANonCreatingInvocation(t *testing.T) {
 	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[image]\nref = \"ghcr.io/me/box:1\"\ndockerfile = \"agentbox.dockerfile\"\n",
+		"agentbox.toml": "[image]\nref = \"ghcr.io/me/box:1\"\ndockerfile = \"agentbox.dockerfile\"\n",
 	}, containerOnly())
 	readErr := captureStderr(t, opts)
-	opts.DryRun = true
 
 	c, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	seedBox(t, c)
-	if err := c.CmdUp(); err != ErrHandled {
-		t.Fatalf("dry run on an existing box: %v", err)
+	plan, err := c.BuildPlan()
+	if err != nil {
+		t.Fatal(err)
 	}
+	c.emitPlanWarnings(plan)
 	if got := readErr(); !strings.Contains(got, "the dockerfile is ignored") {
 		t.Errorf("the ignored-dockerfile warning never reached the user on an existing box; stderr:\n%s", got)
 	}
 }
 
-// --dry-run --json is the documented inspection surface, and it changes
-// nothing. A box whose engine has since stopped is precisely when "what would
-// this do" is worth asking, so it must answer rather than exit 69 -- the
-// unsatisfiable floor is reported inside the plan instead.
-func TestDryRunAnswersWhenNoBackendIsAvailable(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, noBackends())
-	opts.DryRun = true
+// `status` reports on a box whose engine has since stopped rather than exiting
+// 69: it changes nothing, so refusing to answer hides the answer behind the
+// problem the user is diagnosing. The unsatisfiable floor becomes a warning
+// inside the plan instead.
+func TestStatusAnswersWhenNoBackendIsAvailable(t *testing.T) {
+	opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, noBackends())
 
 	c, err := Resolve(opts)
 	if err != nil {
@@ -821,9 +802,9 @@ func TestDryRunAnswersWhenNoBackendIsAvailable(t *testing.T) {
 	}
 	seedBox(t, c)
 
-	plan, err := c.planFor()
+	plan, err := c.BuildPlanLenient()
 	if err != nil {
-		t.Fatalf("--dry-run must not refuse when no backend is available: %v", err)
+		t.Fatalf("status must not refuse when no backend is available: %v", err)
 	}
 	found := false
 	for _, w := range plan.Warnings {
@@ -834,8 +815,8 @@ func TestDryRunAnswersWhenNoBackendIsAvailable(t *testing.T) {
 	if !found {
 		t.Errorf("the unsatisfiable floor must be visible in the plan; warnings: %v", plan.Warnings)
 	}
-	if _, err := c.CmdRun(nil, false); err != ErrHandled {
-		t.Errorf("dry run on an existing box with no backend: %v", err)
+	if err := c.CmdStatus(); err != nil {
+		t.Errorf("status on an existing box with no backend: %v", err)
 	}
 }
 
@@ -844,7 +825,7 @@ func TestDryRunAnswersWhenNoBackendIsAvailable(t *testing.T) {
 // hand-off must not deadlock against itself, and the shared phase must still
 // admit a second command, or an interactive shell would serialize the box.
 func TestRunLockPhases(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
 	c, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -930,7 +911,7 @@ func TestScaffoldedProjectPlansCleanly(t *testing.T) {
 // fix it.
 func TestNoImageIsRefused(t *testing.T) {
 	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[image]\nbuild_args = {}\n", // an [image] table that names neither
+		"agentbox.toml": "[image]\nbuild_args = {}\n", // an [image] table that names neither
 	}, containerOnly())
 	c, err := Resolve(opts)
 	if err != nil {
@@ -952,7 +933,7 @@ func TestNoImageIsRefused(t *testing.T) {
 // so a box built on an engine that could not isolate it says so on every
 // invocation -- not once, at creation, into a scrollback nobody keeps.
 func TestHostGatewayOnBridgeWarnsEveryInvocation(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
 	readErr := captureStderr(t, opts)
 	opts.Quiet = false
 	c, err := Resolve(opts)
@@ -981,67 +962,12 @@ func TestHostGatewayOnBridgeWarnsEveryInvocation(t *testing.T) {
 	}
 }
 
-// --force-isolation never reached an enum check. backend.tierRank returns the
-// vm rank for exactly "vm" and the container rank for everything else, so
-// `--force-isolation VM`, or a typo, silently lowered the floor and froze the
-// misspelling into box metadata. Lowering the floor is the one thing that may
-// never happen quietly.
-func TestForceIsolationIsValidated(t *testing.T) {
-	for _, bad := range []string{"VM", "Vm", "vmm", "kata", "hypervisor", "true"} {
-		opts, _ := testEnv(t, map[string]string{
-			"agentbox.toml": "version = 1\n[security]\nmin_isolation = \"vm\"\n",
-		}, containerOnly())
-		opts.ForceIsolation = bad
-		_, err := Resolve(opts)
-		if err == nil {
-			t.Errorf("--force-isolation %q was accepted", bad)
-			continue
-		}
-		ee, ok := err.(*ExitError)
-		if !ok || ee.Code != ExUsage {
-			t.Errorf("--force-isolation %q: want exit %d, got %v", bad, ExUsage, err)
-		}
-	}
-	for _, good := range []string{"container", "vm"} {
-		opts, _ := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, bothTiers())
-		opts.ForceIsolation = good
-		if _, err := Resolve(opts); err != nil {
-			t.Errorf("--force-isolation %q was refused: %v", good, err)
-		}
-	}
-}
-
-// Forcing a tier that is at or above the declared floor is not a reduction, so
-// it must not be recorded as one -- the recorded override is warned about on
-// every invocation with a sentence saying the box runs BELOW the floor, which
-// would then be false.
-func TestForceIsolationUpwardIsNotRecordedAsAReduction(t *testing.T) {
-	opts, _ := testEnv(t, map[string]string{
-		"agentbox.toml": "version = 1\n[security]\nmin_isolation = \"container\"\n",
-	}, bothTiers())
-	opts.ForceIsolation = "vm"
-	c, err := Resolve(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := c.BuildPlan()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plan.Forced != "" {
-		t.Errorf("forcing up to %q was recorded as running below the floor", plan.Forced)
-	}
-	if plan.Backend.Tier != backend.TierVM {
-		t.Errorf("the forced tier was not applied: %v", plan.Backend.Tier)
-	}
-}
-
 // `rm` reclaims only what agentbox built, and BoxMeta.ImageBuilt is what
 // distinguishes the two. recreate() refreshed ImageRef but not ImageBuilt, so
 // a project switching from [image].dockerfile to a pinned [image].ref got its
 // own image deleted by the next `agentbox rm`.
 func TestRecreateRefreshesEveryFrozenField(t *testing.T) {
-	opts, ws := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	opts, ws := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
 	c, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -1057,7 +983,7 @@ func TestRecreateRefreshesEveryFrozenField(t *testing.T) {
 	// The project switches to an image it built elsewhere.
 	pinned := "ghcr.io/acme/box:2026-06"
 	if err := os.WriteFile(filepath.Join(ws, "agentbox.toml"),
-		[]byte("version = 1\n[image]\nref = \""+pinned+"\"\n"), 0o644); err != nil {
+		[]byte("[image]\nref = \""+pinned+"\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	opts2, _ := opts, ws
@@ -1103,7 +1029,7 @@ func TestExistingBoxKeepsItsBackendWhenTheHostGainsATier(t *testing.T) {
 	opts, _ := testEnv(t, map[string]string{
 		// guest_root = "allow" is what the scaffold writes; under the container
 		// tier it must stay off, whatever the vm tier would have done.
-		"agentbox.toml": "version = 1\n[security]\nmin_isolation = \"container\"\n[security.vm]\nguest_root = \"allow\"\n",
+		"agentbox.toml": "[security]\nmin_isolation = \"container\"\n[security.vm]\nguest_root = \"allow\"\n",
 	}, containerOnly())
 	c, err := Resolve(opts)
 	if err != nil {
@@ -1156,8 +1082,9 @@ func TestExistingBoxKeepsItsBackendWhenTheHostGainsATier(t *testing.T) {
 // Raising the floor above what an existing box was created on is not something
 // to run under quietly.
 func TestExistingBoxBelowARaisedFloorIsRefused(t *testing.T) {
-	opts, ws := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, bothTiers())
-	opts.Backend = "container"
+	opts, ws := testEnv(t, map[string]string{
+		"agentbox.toml": "[security]\nbackend = \"container\"\n",
+	}, bothTiers())
 	c, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -1167,10 +1094,9 @@ func TestExistingBoxBelowARaisedFloorIsRefused(t *testing.T) {
 	}
 
 	if err := os.WriteFile(filepath.Join(ws, "agentbox.toml"),
-		[]byte("version = 1\n[security]\nmin_isolation = \"vm\"\n[image]\ndockerfile = \""+DockerfileName+"\"\n"), 0o644); err != nil {
+		[]byte("[security]\nmin_isolation = \"vm\"\n[image]\ndockerfile = \""+DockerfileName+"\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	opts.Backend = ""
 	c2, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -1186,15 +1112,15 @@ func TestExistingBoxBelowARaisedFloorIsRefused(t *testing.T) {
 	if !strings.Contains(ee.Msg, "--recreate") {
 		t.Errorf("the refusal must name the way out: %q", ee.Msg)
 	}
-	// A dry run still answers, because it changes nothing.
+	// `status` still answers, because it changes nothing.
 	if _, err := c2.BuildPlanLenient(); err != nil {
-		t.Errorf("--dry-run must still produce a plan: %v", err)
+		t.Errorf("status must still produce a plan: %v", err)
 	}
 }
 
-// --rebuild used to be reachable only when the box did not exist in the
-// runtime, so it was a silent no-op on every existing box: nothing built,
-// nothing printed, exit 0.
+// --rebuild applies whether or not the box exists in the runtime. Reachable
+// only for a box that does not exist yet, it would be a silent no-op on every
+// established box: nothing built, nothing printed, exit 0.
 func TestRebuildAppliesToAnExistingBox(t *testing.T) {
 	for _, c := range []struct {
 		name                      string
@@ -1217,11 +1143,11 @@ func TestRebuildAppliesToAnExistingBox(t *testing.T) {
 	}
 }
 
-// --recreate is a global flag. `agentbox up --recreate` used to accept it and
-// reuse the stale box -- right after printing a drift warning telling the user
-// to recreate.
+// --recreate is a global flag, so `up` must honor it. Accepting it and reusing
+// the stale box — right after printing a drift warning telling the user to
+// recreate — would be the worst of both.
 func TestUpHonorsRecreate(t *testing.T) {
-	opts, ws := testEnv(t, map[string]string{"agentbox.toml": "version = 1\n"}, containerOnly())
+	opts, ws := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
 	c, err := Resolve(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -1236,7 +1162,7 @@ func TestUpHonorsRecreate(t *testing.T) {
 
 	// Change the configuration, then `up --recreate`.
 	if err := os.WriteFile(filepath.Join(ws, "agentbox.toml"),
-		[]byte("version = 1\n[resources]\nmemory = \"16g\"\n[image]\ndockerfile = \""+DockerfileName+"\"\n"), 0o644); err != nil {
+		[]byte("[resources]\nmemory = \"16g\"\n[image]\ndockerfile = \""+DockerfileName+"\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	opts.Recreate = true

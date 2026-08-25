@@ -64,9 +64,10 @@ func TestNoDefaultsLayer(t *testing.T) {
 	}
 }
 
-// A flag is as explicit as a file -- the person at the prompt typed it -- so it
-// satisfies a required key for that invocation.
-func TestFlagsSatisfyRequiredKeys(t *testing.T) {
+// A required key is satisfied by a file and by nothing else. There is no flag
+// layer: every value the box runs under is written down somewhere a reviewer
+// can read it.
+func TestOnlyAFileSatisfiesARequiredKey(t *testing.T) {
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"), completeConfig("network.mode"))
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws})
@@ -76,11 +77,14 @@ func TestFlagsSatisfyRequiredKeys(t *testing.T) {
 	if err := res.RequireComplete(); err == nil {
 		t.Fatal("network.mode was omitted; it must be reported missing")
 	}
-	if err := res.ApplyFlags(map[string]any{"network": map[string]any{"mode": "off"}}); err != nil {
+
+	writeFile(t, filepath.Join(ws, "agentbox.toml"), completeConfig())
+	res, err = load(t, LoadOptions{WorkspaceRoot: ws})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := res.RequireComplete(); err != nil {
-		t.Errorf("--network supplied the key; it must satisfy the requirement: %v", err)
+		t.Errorf("a complete config must satisfy every requirement: %v", err)
 	}
 }
 
@@ -93,7 +97,6 @@ func completeConfig(omit ...string) string {
 		skip[k] = true
 	}
 	values := map[string]string{
-		"version":                              "1",
 		"box.default_command":                  `["bash", "-l"]`,
 		"workspace.mount":                      `"/workspace"`,
 		"workspace.readonly":                   "false",
@@ -153,7 +156,7 @@ func TestDockerfileRelativeToUserConfigDir(t *testing.T) {
 	ws := t.TempDir()
 	// A baseline Dockerfile kept next to the user config in $XDG_CONFIG_HOME.
 	writeFile(t, filepath.Join(user, "Dockerfile"), "FROM ubuntu:26.04\n")
-	writeFile(t, filepath.Join(user, "config.toml"), "version = 1\n[image]\ndockerfile = \"Dockerfile\"\n")
+	writeFile(t, filepath.Join(user, "config.toml"), "[image]\ndockerfile = \"Dockerfile\"\n")
 
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
 	if err != nil {
@@ -165,7 +168,7 @@ func TestDockerfileRelativeToUserConfigDir(t *testing.T) {
 	}
 
 	// A workspace config resolves its relative path against the workspace root.
-	writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n[image]\ndockerfile = \"my.Dockerfile\"\n")
+	writeFile(t, filepath.Join(ws, "agentbox.toml"), "[image]\ndockerfile = \"my.Dockerfile\"\n")
 	res2, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +195,7 @@ func TestBackendScopeStatic(t *testing.T) {
 	}
 	for _, c := range cases {
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n"+c.toml+"\n")
+		writeFile(t, filepath.Join(ws, "agentbox.toml"), c.toml+"\n")
 		_, err := load(t, LoadOptions{WorkspaceRoot: ws})
 		if err == nil {
 			t.Errorf("config %q: expected schema error, got none", c.toml)
@@ -207,18 +210,18 @@ func TestBackendScopeStatic(t *testing.T) {
 func TestUnknownKeysHardError(t *testing.T) {
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[securiy]\nmin_isolation = \"vm\"\n")
+		"[securiy]\nmin_isolation = \"vm\"\n")
 	_, err := load(t, LoadOptions{WorkspaceRoot: ws})
 	if err == nil || !strings.Contains(err.Error(), "securiy") {
 		t.Fatalf("misspelled table must fail naming the key, got: %v", err)
 	}
 }
 
-// The keys removed in the MVP scale-back must fail loudly rather than being
-// ignored: a config that still carries them is asking for behavior agentbox
-// no longer has, and silently dropping it would be the exact "silently
-// ignored key" failure the schema exists to prevent.
-func TestRemovedKeysAreHardErrors(t *testing.T) {
+// A key agentbox does not implement must fail loudly rather than be ignored.
+// These are all plausible things to write in a config and none of them do
+// anything, which is exactly the "silently ignored key" the schema exists to
+// prevent.
+func TestUnimplementedKeysAreHardErrors(t *testing.T) {
 	for _, body := range []string{
 		"extends = \"base.toml\"",
 		"[box]\nprofile = \"x\"",
@@ -237,35 +240,9 @@ func TestRemovedKeysAreHardErrors(t *testing.T) {
 		"[security]\nstrip_setuid = false",
 	} {
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n"+body+"\n")
+		writeFile(t, filepath.Join(ws, "agentbox.toml"), body+"\n")
 		if _, err := load(t, LoadOptions{WorkspaceRoot: ws}); err == nil {
 			t.Errorf("removed key %q was accepted; it must be a hard error", body)
-		}
-	}
-}
-
-// The keys that moved into the project's own image are the ones people will
-// still have in a committed config, and "unknown key" reads as a typo there:
-// the fix is not a spelling correction, it is a line in a Dockerfile. Each of
-// them has to say so.
-func TestImageOwnershipKeysExplainTheMigration(t *testing.T) {
-	for _, c := range []struct{ body, key string }{
-		{"[toolchains]\nnode = \"24\"", "toolchains"},
-		{"[agents]\ninstall = [\"claude-code\"]", "agents"},
-		{"[security]\nstrip_setuid = true", "security.strip_setuid"},
-	} {
-		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n"+c.body+"\n")
-		_, err := load(t, LoadOptions{WorkspaceRoot: ws})
-		if err == nil {
-			t.Fatalf("%s was accepted", c.key)
-		}
-		msg := err.Error()
-		if !strings.Contains(msg, c.key) {
-			t.Errorf("error for %s does not name the key: %s", c.key, msg)
-		}
-		if !strings.Contains(msg, "agentbox.dockerfile") && !strings.Contains(msg, "[image]") {
-			t.Errorf("error for %s does not say where the behavior went: %s", c.key, msg)
 		}
 	}
 }
@@ -276,7 +253,7 @@ func TestArrayMergeSemantics(t *testing.T) {
 		"[network]\nallow = [\"github.com\", \"registry.npmjs.org\"]\n")
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[network]\nallow = [\"pypi.org\", \"!registry.npmjs.org\"]\n")
+		"[network]\nallow = [\"pypi.org\", \"!registry.npmjs.org\"]\n")
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
 	if err != nil {
 		t.Fatal(err)
@@ -288,7 +265,7 @@ func TestArrayMergeSemantics(t *testing.T) {
 
 	ws2 := t.TempDir()
 	writeFile(t, filepath.Join(ws2, "agentbox.toml"),
-		"version = 1\n[network]\nallow = [\"!reset\", \"crates.io\"]\n")
+		"[network]\nallow = [\"!reset\", \"crates.io\"]\n")
 	res2, err := load(t, LoadOptions{WorkspaceRoot: ws2, UserConfigDir: user})
 	if err != nil {
 		t.Fatal(err)
@@ -302,7 +279,7 @@ func TestOriginTracking(t *testing.T) {
 	user := t.TempDir()
 	writeFile(t, filepath.Join(user, "config.toml"), "[network]\nmode = \"open\"\n")
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n[network]\nmode = \"off\"\n")
+	writeFile(t, filepath.Join(ws, "agentbox.toml"), "[network]\nmode = \"off\"\n")
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
 	if err != nil {
 		t.Fatal(err)
@@ -318,8 +295,8 @@ func TestOriginTracking(t *testing.T) {
 
 func TestBothWorkspaceFilesError(t *testing.T) {
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n")
-	writeFile(t, filepath.Join(ws, ".agentbox.toml"), "version = 1\n")
+	writeFile(t, filepath.Join(ws, "agentbox.toml"), "")
+	writeFile(t, filepath.Join(ws, ".agentbox.toml"), "")
 	_, err := load(t, LoadOptions{WorkspaceRoot: ws})
 	if err == nil {
 		t.Fatal("expected error with both config files present")
@@ -340,42 +317,42 @@ func TestWorkspaceWeakeningWarnsPerKey(t *testing.T) {
 		{
 			name:       "isolation floor lowered",
 			userTOML:   "[security]\nmin_isolation = \"vm\"\n",
-			wsTOML:     "version = 1\n[security]\nmin_isolation = \"container\"\n",
+			wsTOML:     "[security]\nmin_isolation = \"container\"\n",
 			wantKey:    "security.min_isolation",
 			wantValues: []string{`"vm"`, `"container"`},
 		},
 		{
 			name:       "egress opened",
 			userTOML:   "[network]\nmode = \"proxy\"\n",
-			wsTOML:     "version = 1\n[network]\nmode = \"open\"\n",
+			wsTOML:     "[network]\nmode = \"open\"\n",
 			wantKey:    "network.mode",
 			wantValues: []string{`"proxy"`, `"open"`},
 		},
 		{
 			name:       "masking weakened",
 			userTOML:   "[security]\nmask_mode = \"filter\"\n",
-			wsTOML:     "version = 1\n[security]\nmask_mode = \"view\"\n",
+			wsTOML:     "[security]\nmask_mode = \"view\"\n",
 			wantKey:    "security.mask_mode",
 			wantValues: []string{`"filter"`, `"view"`},
 		},
 		{
 			name:       "workspace made read-write",
 			userTOML:   "[workspace]\nreadonly = true\n",
-			wsTOML:     "version = 1\n[workspace]\nreadonly = false\n",
+			wsTOML:     "[workspace]\nreadonly = false\n",
 			wantKey:    "workspace.readonly",
 			wantValues: []string{"true", "false"},
 		},
 		{
 			name:       "guest root allowed",
 			userTOML:   "[security.vm]\nguest_root = \"deny\"\n",
-			wsTOML:     "version = 1\n[security.vm]\nguest_root = \"allow\"\n",
+			wsTOML:     "[security.vm]\nguest_root = \"allow\"\n",
 			wantKey:    "security.vm.guest_root",
 			wantValues: []string{`"deny"`, `"allow"`},
 		},
 		{
 			name:       "nested engine enabled",
 			userTOML:   "[security.vm]\nnested_docker = false\n",
-			wsTOML:     "version = 1\n[security.vm]\nnested_docker = true\n",
+			wsTOML:     "[security.vm]\nnested_docker = true\n",
 			wantKey:    "security.vm.nested_docker",
 			wantValues: []string{"false", "true"},
 		},
@@ -430,7 +407,7 @@ func TestWorkspaceTighteningIsQuiet(t *testing.T) {
 	writeFile(t, filepath.Join(user, "config.toml"), "[security]\nmin_isolation = \"container\"\n[network]\nmode = \"open\"\n")
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[security]\nmin_isolation = \"vm\"\n[network]\nmode = \"proxy\"\n")
+		"[security]\nmin_isolation = \"vm\"\n[network]\nmode = \"proxy\"\n")
 
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
 	if err != nil {
@@ -443,26 +420,27 @@ func TestWorkspaceTighteningIsQuiet(t *testing.T) {
 	}
 }
 
-// A flag is typed by the person at the prompt, so it is allowed to loosen
-// anything -- and it also clears the complaint about the workspace, because
-// the workspace value is no longer what is in effect.
-func TestFlagLooseningIsNotWarnedAbout(t *testing.T) {
+// A workspace layer that loosens the user's own value is warned about on
+// every invocation, naming the key and both values. There is no flag that
+// silences it, because there is no flag that reaches the key at all.
+func TestWorkspaceLooseningIsAlwaysWarnedAbout(t *testing.T) {
 	user := t.TempDir()
 	writeFile(t, filepath.Join(user, "config.toml"), "[network]\nmode = \"off\"\n")
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n[network]\nmode = \"proxy\"\n")
+	writeFile(t, filepath.Join(ws, "agentbox.toml"), "[network]\nmode = \"open\"\n")
 
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := res.ApplyFlags(map[string]any{"network": map[string]any{"mode": "open"}}); err != nil {
-		t.Fatal(err)
-	}
+	var found bool
 	for _, w := range res.Warnings {
-		if strings.Contains(w, "network.mode") {
-			t.Errorf("an explicit flag must not be warned about as a workspace weakening: %q", w)
+		if strings.Contains(w, "network.mode") && strings.Contains(w, "off") && strings.Contains(w, "open") {
+			found = true
 		}
+	}
+	if !found {
+		t.Errorf("a workspace loosening off -> open must be warned about by name, got %q", res.Warnings)
 	}
 }
 
@@ -477,7 +455,7 @@ func TestFlagLooseningIsNotWarnedAbout(t *testing.T) {
 func TestDangerousSettingsAreDisclosedWhicheverLayerSetThem(t *testing.T) {
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[security]\nmin_isolation = \"vm\"\n[security.vm]\nnested_docker = true\n"+
+		"[security]\nmin_isolation = \"vm\"\n[security.vm]\nnested_docker = true\n"+
 			"[security.container]\ncap_add = [\"NET_RAW\"]\n")
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws})
 	if err != nil {
@@ -499,7 +477,7 @@ func TestDangerousSettingsAreDisclosedWhicheverLayerSetThem(t *testing.T) {
 func TestNestedDockerAlwaysWarns(t *testing.T) {
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[security]\nmin_isolation = \"vm\"\n[security.vm]\nnested_docker = true\n")
+		"[security]\nmin_isolation = \"vm\"\n[security.vm]\nnested_docker = true\n")
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws})
 	if err != nil {
 		t.Fatal(err)
@@ -517,7 +495,7 @@ func TestNestedDockerAlwaysWarns(t *testing.T) {
 func TestCapAddWarns(t *testing.T) {
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[security.container]\ncap_add = [\"NET_RAW\"]\n")
+		"[security.container]\ncap_add = [\"NET_RAW\"]\n")
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws})
 	if err != nil {
 		t.Fatal(err)
@@ -536,7 +514,7 @@ func TestCapAddWarns(t *testing.T) {
 func TestEnumValidation(t *testing.T) {
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[network]\nmode = \"blended\"\n")
+		"[network]\nmode = \"blended\"\n")
 	if _, err := load(t, LoadOptions{WorkspaceRoot: ws}); err == nil {
 		t.Fatal("invalid enum value must fail")
 	}
@@ -591,7 +569,7 @@ names = ["HOME", "SSH_AUTH_SOCK"]
 func TestPassthroughScalarIsAnErrorNamingTheTable(t *testing.T) {
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[variables]\npassthrough = \"HOME\"\n")
+		"[variables]\npassthrough = \"HOME\"\n")
 	_, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: t.TempDir()})
 	if err == nil {
 		t.Fatal("a scalar at variables.passthrough must be an error, not a dropped variable")
@@ -601,7 +579,7 @@ func TestPassthroughScalarIsAnErrorNamingTheTable(t *testing.T) {
 	}
 }
 
-// Arrays append, so `config --origin` has to name every layer that put
+// Arrays append, so origin attribution has to name every layer that put
 // something in. Crediting only the last one told the user a repository granted
 // an allowlist half of which came from their own config -- and the old code
 // did the reverse of that as well, appending a layer that contributed nothing
@@ -611,7 +589,7 @@ func TestArrayOriginNamesEveryContributor(t *testing.T) {
 	writeFile(t, filepath.Join(user, "config.toml"), "[network]\nallow = [\"a.example\"]\n")
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[network]\nallow = [\"b.example\"]\n")
+		"[network]\nallow = [\"b.example\"]\n")
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
 	if err != nil {
 		t.Fatal(err)
@@ -627,11 +605,11 @@ func TestArrayOriginNamesEveryContributor(t *testing.T) {
 		t.Errorf("origin %q does not name the workspace, which contributed b.example", origin)
 	}
 
-	// A layer that contributes nothing must not be named. Otherwise --origin
+	// A layer that contributes nothing must not be named. Otherwise attribution
 	// claims a repository participated in an allowlist it never touched.
 	ws2 := t.TempDir()
 	writeFile(t, filepath.Join(ws2, "agentbox.toml"),
-		"version = 1\n[network]\nallow = []\n")
+		"[network]\nallow = []\n")
 	res2, err := load(t, LoadOptions{WorkspaceRoot: ws2, UserConfigDir: user})
 	if err != nil {
 		t.Fatal(err)
@@ -643,7 +621,7 @@ func TestArrayOriginNamesEveryContributor(t *testing.T) {
 	// A key only the workspace sets is attributed to the workspace alone.
 	ws3 := t.TempDir()
 	writeFile(t, filepath.Join(ws3, "agentbox.toml"),
-		"version = 1\n[network]\ndeny = [\"bad.example\"]\n")
+		"[network]\ndeny = [\"bad.example\"]\n")
 	res3, err := load(t, LoadOptions{WorkspaceRoot: ws3, UserConfigDir: user})
 	if err != nil {
 		t.Fatal(err)
@@ -659,7 +637,7 @@ func TestArrayOriginNamesEveryContributor(t *testing.T) {
 func TestAuditOffIsDisclosed(t *testing.T) {
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[network]\nmode = \"proxy\"\naudit = false\n")
+		"[network]\nmode = \"proxy\"\naudit = false\n")
 	res, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
@@ -688,10 +666,10 @@ func TestUnconfinedSeccompIsRefused(t *testing.T) {
 		ws, user := t.TempDir(), t.TempDir()
 		body := "[security.container]\nseccomp = \"unconfined\"\n"
 		if layer == "workspace" {
-			writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n"+body)
+			writeFile(t, filepath.Join(ws, "agentbox.toml"), body)
 			writeFile(t, filepath.Join(user, "config.toml"), "")
 		} else {
-			writeFile(t, filepath.Join(ws, "agentbox.toml"), "version = 1\n")
+			writeFile(t, filepath.Join(ws, "agentbox.toml"), "")
 			writeFile(t, filepath.Join(user, "config.toml"), body)
 		}
 		_, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: user})
@@ -706,7 +684,7 @@ func TestUnconfinedSeccompIsRefused(t *testing.T) {
 	// A profile the project ships is not refused: the key exists to tighten.
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, "agentbox.toml"),
-		"version = 1\n[security.container]\nseccomp = \"profiles/box.json\"\n")
+		"[security.container]\nseccomp = \"profiles/box.json\"\n")
 	if _, err := load(t, LoadOptions{WorkspaceRoot: ws, UserConfigDir: t.TempDir()}); err != nil {
 		t.Errorf("a project-supplied profile path must be accepted: %v", err)
 	}

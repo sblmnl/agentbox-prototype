@@ -3,7 +3,6 @@ package app
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,22 +13,10 @@ import (
 	"github.com/sblmnl/agentbox/internal/state"
 )
 
-// ErrHandled signals "output already produced; exit 0".
-var ErrHandled = &ExitError{Code: 0}
-
-func (c *Ctx) printPlan(plan *Plan) error {
-	blob, _ := json.MarshalIndent(plan, "", "  ")
-	fmt.Println(string(blob))
-	return ErrHandled
-}
-
-// posture prints what is actually in force, on every invocation that starts a
-// box. The workspace config wins over the user's when they disagree -- that is
-// ordinary layering -- so the guard against a repo quietly weakening someone's
-// setup is not to refuse the value but to state the result. Anything that
-// reduced a property relative to the user's own configuration has already been
-// warned about by name; this line is the summary that makes the warning make
-// sense.
+// posture states what is actually in force, on every invocation that starts a
+// box. A workspace config outranks the user's own, so the guard against a repo
+// quietly weakening someone's setup is not to refuse the value but to state
+// the result.
 func (c *Ctx) posture(plan *Plan) {
 	if c.Opts.Quiet {
 		return
@@ -48,44 +35,30 @@ func (c *Ctx) posture(plan *Plan) {
 		plan.Backend.Name, plan.Backend.Tier, net, masked)
 }
 
-// CmdRun implements bare `agentbox`, `run CMD...`, and `shell`.
-func (c *Ctx) CmdRun(argv []string, interactiveShell bool) (int, error) {
+// CmdRun implements bare `agentbox` and `agentbox CMD...`.
+func (c *Ctx) CmdRun(argv []string) (int, error) {
 	meta, err := c.selectBox(true)
 	if err != nil {
 		return 0, err
 	}
-	if meta == nil {
-		return 0, ErrHandled // dry-run path
-	}
-	plan, err := c.planFor()
+	plan, err := c.BuildPlan()
 	if err != nil {
 		return 0, err
 	}
 	c.emitPlanWarnings(plan)
 	c.warnDrift(meta, plan)
-	if c.Opts.DryRun {
-		return 0, c.printPlan(plan)
-	}
 	if c.Opts.Recreate {
 		if err := c.recreate(meta, plan); err != nil {
 			return 0, err
 		}
 	}
 
-	// Two phases, because bringing the box up and running in it want
-	// different locks.
-	//
-	// ensureUp is a lifecycle transition -- it creates networks, containers
-	// and persistent state -- so it needs the exclusive lock. Under the
-	// shared one, two `agentbox` invocations in the same workspace both see
-	// `Inspect` report the box absent and both try to create it, and the
-	// loser gets the engine's "the container name is already in use" wrapped
-	// as an internal error. Holding it exclusively turns the loser's
-	// re-inspect into the no-op it should always have been.
-	//
-	// The exec that follows only needs the shared lock: concurrent commands
-	// in one box are ordinary, and holding the exclusive lock for the
-	// lifetime of an interactive shell would serialize them.
+	// Two phases, two locks. ensureUp creates networks, containers and
+	// persistent state, so it takes the exclusive lock: without it two
+	// invocations in one workspace both see the box absent and both try to
+	// create it. The exec that follows takes the shared lock, because
+	// concurrent commands in one box are ordinary and holding the exclusive
+	// lock for the lifetime of a shell would serialize them.
 	upLock, err := c.Store.LockBoxExclusive(c.Key)
 	if err != nil {
 		return 0, Softwaref("%v", err)
@@ -105,63 +78,41 @@ func (c *Ctx) CmdRun(argv []string, interactiveShell bool) (int, error) {
 	c.posture(plan)
 
 	if len(argv) == 0 {
-		// `shell` means an interactive shell by definition -- that is what the
-		// subcommand is. A bare `agentbox` runs what the project wrote in
-		// [box].default_command, which is required and validated non-empty.
 		argv = c.Cfg.Config.Box.DefaultCommand
-		if interactiveShell {
-			argv = []string{"bash", "-l"}
-		}
 	}
 	be, err := c.activeBackend(meta)
 	if err != nil {
 		return 0, err
 	}
-	es := backend.ExecSpec{
+	code, err := be.Exec(plan.ResourceName, backend.ExecSpec{
 		Argv:    argv,
 		TTY:     stdinIsTTY() && stdoutIsTTY(), // only when both are terminals
-		Root:    c.Opts.Root,
 		Workdir: plan.GuestWorkdir,
 		Env:     plan.Env,
-	}
-	if c.Opts.Root && meta.Tier == "container" {
-		// uid 0 in a container guest is not the same claim as vm guest root;
-		// the runtime still confines it, but every capability is dropped.
-		fmt.Fprintln(c.Stderr, "warning: --root under the container tier runs uid 0 with all capabilities dropped; masking relies on the guest lacking CAP_SYS_ADMIN")
-	}
-	code, err := be.Exec(plan.ResourceName, es)
+	})
 	if err != nil {
 		if hint := c.missingCommandHint(argv, err.Error()); hint != "" {
 			return 0, Usagef("%s", hint)
 		}
 		return 0, Softwaref("%v", err)
 	}
-	// 126/127 is deliberately NOT hinted on. Those codes are indistinguishable
-	// from the same codes produced by a command that ran perfectly well --
-	// `bash -c 'nosuchtool'`, or make propagating a 127 out of a recipe --
-	// and agentbox has no way to tell the two apart without the engine
-	// saying so, which is what the err branch above reads. Guessing there
-	// tells a user whose build is broken that bash is missing from the box.
+	// 126/127 is deliberately not hinted on: those codes are indistinguishable
+	// from the same codes produced by a command that ran fine (`bash -c
+	// 'nosuchtool'`, or make propagating a 127 out of a recipe). Guessing
+	// there tells a user whose build is broken that bash is missing.
 	return code, nil // in-box exit code returned verbatim
 }
 
-// missingCommandHint explains an in-box command that could not be started.
-//
-// The failure that produces it is the most likely first-run mistake there is:
-// `agentbox claude` in a project whose egress allows the agent's endpoints but
-// whose image never installed it. The runtime's own answer -- "the file claude
-// was not found", attached to a container id -- says nothing about either.
-//
-// The hint names the image the box was built from, because that is the only
-// place the answer can be: agentbox installs nothing into a box on its own
-// account and has no list of tools it knows how to add.
+// missingCommandHint explains an in-box command that could not be started,
+// naming the image the box was built from: agentbox installs nothing into a
+// box on its own account, so that image is the only place the answer can be.
 func (c *Ctx) missingCommandHint(argv []string, engineErr string) string {
 	if len(argv) == 0 {
 		return ""
 	}
-	// The engine's own words are the only evidence that the *box* is what
-	// failed. Without them the hint is a guess, and the guess is wrong for
-	// every command that ran and exited 126/127 on its own account.
+	// The engine's own words are the only evidence that the box is what
+	// failed; without them the hint is wrong for every command that ran and
+	// exited 126/127 on its own account.
 	if !strings.Contains(engineErr, "not found") &&
 		!strings.Contains(engineErr, "no such file") &&
 		!strings.Contains(engineErr, "executable file not found") {
@@ -203,11 +154,10 @@ func (c *Ctx) recreate(meta *state.BoxMeta, plan *Plan) error {
 	if err == nil {
 		_ = be.Remove(plan.ResourceName, true)
 	}
-	// Every field createBox freezes is refreshed, not a chosen subset. A
+	// Every field createBox freezes is refreshed, not a chosen subset: a
 	// recreated box is built from current configuration by definition, so a
-	// field left behind is metadata describing a box that no longer exists --
-	// and ImageBuilt is the field `rm` consults to decide whether the image is
-	// agentbox's to reclaim. Stale at true after a switch from
+	// field left behind describes a box that no longer exists. ImageBuilt is
+	// the one that bites — stale at true after a switch from
 	// [image].dockerfile to [image].ref, it makes `rm` delete the user's own
 	// pinned image.
 	meta.ConfigDigest = c.ConfigDigest()
@@ -217,7 +167,6 @@ func (c *Ctx) recreate(meta *state.BoxMeta, plan *Plan) error {
 	meta.MaskMode = plan.MaskMode
 	meta.Backend = plan.Backend.Name
 	meta.Tier = string(plan.Backend.Tier)
-	meta.ForceIsolation = plan.Forced
 	meta.MemoryLimit = c.Cfg.Config.Resources.Memory
 	if err := c.Store.SaveBox(meta); err != nil {
 		return Softwaref("%v", err)
@@ -231,22 +180,15 @@ func (c *Ctx) CmdUp() error {
 	if err != nil {
 		return err
 	}
-	if meta == nil {
-		return ErrHandled
-	}
-	plan, err := c.planFor()
+	plan, err := c.BuildPlan()
 	if err != nil {
 		return err
 	}
 	c.emitPlanWarnings(plan)
 	c.warnDrift(meta, plan)
-	if c.Opts.DryRun {
-		return c.printPlan(plan)
-	}
-	// --recreate is a global flag, so `up` honors it exactly as bare
-	// `agentbox` does. Accepting it and reusing the stale box -- right after
-	// printing a drift warning telling the user to recreate -- was the worst
-	// of both.
+	// --recreate is a global flag, so `up` honors it as bare `agentbox` does:
+	// reusing the stale box right after warning about drift would be the
+	// worst of both.
 	if c.Opts.Recreate {
 		if err := c.recreate(meta, plan); err != nil {
 			return err
@@ -266,7 +208,7 @@ func (c *Ctx) CmdUp() error {
 
 // CmdDown stops the box and removes its guest and networks. The persistent
 // home and the box's identity survive, so `agentbox` brings back the same box
-// rather than a fresh one -- that is what separates `down` from `rm`.
+// rather than a fresh one — that is what separates `down` from `rm`.
 func (c *Ctx) CmdDown() error {
 	meta, err := c.selectBox(false)
 	if err != nil {
@@ -357,39 +299,11 @@ func (c *Ctx) imageSharedWith(meta *state.BoxMeta) (bool, string) {
 	return false, ""
 }
 
-// CmdBuild builds or rebuilds the image.
-func (c *Ctx) CmdBuild(noCache bool) error {
-	plan, err := c.BuildPlan()
-	if err != nil {
-		return err
-	}
-	avs := c.Availabilities()
-	for _, av := range avs {
-		if av.Available && av.Name == "container" {
-			return c.buildImage(backend.NewContainerBackend(av.Runtime), plan, noCache)
-		}
-	}
-	// A vm-only host builds through the same engine CLI; the VM runtime is
-	// not involved in a build (the image is the same artifact).
-	for _, av := range avs {
-		if av.Available && av.Name == "vm" {
-			return c.buildImage(backend.NewVMBackend(av.Runtime, c.Store.Root), plan, noCache)
-		}
-	}
-	return Unavailablef("no available backend can build images on this host")
-}
-
 // WriteBuildContext copies the project's [image].dockerfile into the cache dir
-// and returns the build-context directory, named by the file's 16-hex content
-// digest. The context contains only the Dockerfile, so it must be
-// self-contained: install via RUN rather than COPY from the host, and use
-// [image].ref for an image whose build needs a context. (The directory is
-// keyed on the file alone; the image *tag* also covers the build arguments,
-// which the context does not hold.)
-//
-// There is nothing to generate here. A project with no [image].dockerfile has
-// either pinned [image].ref, which is never built, or has not said what its
-// box runs, which image.Resolve refused before this was reached.
+// and returns the build-context directory, named by the file's content digest.
+// The context holds only the Dockerfile, so it must be self-contained:
+// install via RUN rather than COPY from the host, and use [image].ref for an
+// image whose build needs a context.
 func (c *Ctx) WriteBuildContext() (string, error) {
 	p := c.Cfg.Config.Image.Dockerfile
 	if p == "" {
@@ -428,17 +342,15 @@ func (c *Ctx) CmdLogs(proxy, denied, follow bool) error {
 	if !denied {
 		return be.Logs(resource, proxy, follow)
 	}
-	// Denied filter: squid logs TCP_DENIED for refused requests. Both tiers
-	// run the sidecar as a container, so both read it the same way.
+	// Denied filter: squid logs TCP_DENIED for refused requests.
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return Softwaref("%v", err)
 	}
-	// The engine's stderr gets its own buffer rather than the pipe. Routed
-	// into the pipe it would be swallowed by the DENIED filter below, so
-	// `logs --denied` against a box whose sidecar is gone -- the ordinary
-	// state after `agentbox down` -- would print nothing and exit 0, which
-	// reads as "no requests were ever denied".
+	// The engine's stderr gets its own buffer rather than the pipe, where the
+	// DENIED filter would swallow it: against a box whose sidecar is gone
+	// (the ordinary state after `down`) that prints nothing and exits 0,
+	// which reads as "no requests were ever denied".
 	var engineErr bytes.Buffer
 	done := make(chan error, 1)
 	go func() {
@@ -458,28 +370,6 @@ func (c *Ctx) CmdLogs(proxy, denied, follow bool) error {
 	if err := <-done; err != nil {
 		return Usagef("no proxy audit log for box %s: %s",
 			resource, strings.TrimSpace(engineErr.String()))
-	}
-	return nil
-}
-
-// CmdVersion prints tool and backend versions.
-func (c *Ctx) CmdVersion() error {
-	info := map[string]any{
-		"agentbox": ToolVersion,
-		"backends": c.Availabilities(),
-	}
-	if c.Opts.JSON {
-		blob, _ := json.MarshalIndent(info, "", "  ")
-		fmt.Println(string(blob))
-		return nil
-	}
-	fmt.Printf("agentbox %s\n", ToolVersion)
-	for _, av := range c.Availabilities() {
-		status := "available"
-		if !av.Available {
-			status = "unavailable: " + av.Reason
-		}
-		fmt.Printf("backend %s (tier %s): %s\n", av.Name, av.Tier, status)
 	}
 	return nil
 }

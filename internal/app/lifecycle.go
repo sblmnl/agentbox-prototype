@@ -45,22 +45,11 @@ func (c *Ctx) createBox() (*state.BoxMeta, error) {
 		return c.Store.LoadBox(c.Key)
 	}
 
-	// A dry run must print the plan even where creation would refuse (it
-	// changes nothing); the refusal itself is visible in the plan's backend
-	// availability.
-	plan, err := c.planFor()
+	plan, err := c.BuildPlan()
 	if err != nil {
 		return nil, err
 	}
 	c.emitPlanWarnings(plan)
-	if plan.Forced != "" {
-		fmt.Fprintf(c.Stderr, "warning: --force-isolation %s: this box runs BELOW the project's declared isolation floor (%s); this is recorded and will be warned about on every invocation\n",
-			plan.Forced, c.Cfg.Config.Security.MinIsolation)
-	}
-
-	if c.Opts.DryRun {
-		return nil, c.printPlan(plan)
-	}
 
 	meta := &state.BoxMeta{
 		Key:               c.Key,
@@ -73,16 +62,14 @@ func (c *Ctx) createBox() (*state.BoxMeta, error) {
 		ImageBuilt:        plan.Image.LocalBuild(),
 		MaskDigest:        plan.MaskDigest(),
 		MaskMode:          plan.MaskMode,
-		ForceIsolation:    plan.Forced,
 		MemoryLimit:       c.Cfg.Config.Resources.Memory,
 		CreatedAt:         time.Now().UTC(),
 	}
 	// Auto-selecting a higher tier silently changes boot time and filesystem
 	// behavior; say so once per workspace, then stay quiet.
-	autoSelected := c.Cfg.Config.Security.Backend == "" && c.Opts.Backend == ""
-	if meta.Tier == string(backend.TierVM) && autoSelected {
+	if meta.Tier == string(backend.TierVM) && c.Cfg.Config.Security.Backend == "" {
 		meta.VMTierNoticed = true
-		fmt.Fprintln(c.Stderr, "notice: selected the vm backend (highest available isolation tier) for this box; boots take seconds and the workspace is shared via virtiofs. Pin the previous behavior with `-b container` or [security].backend = \"container\".")
+		fmt.Fprintln(c.Stderr, "notice: selected the vm backend (highest available isolation tier) for this box; boots take seconds and the workspace is shared via virtiofs. Pin the container tier with [security].backend = \"container\".")
 	}
 	if err := c.Store.SaveBox(meta); err != nil {
 		return nil, Softwaref("%v", err)
@@ -118,7 +105,7 @@ func (c *Ctx) writeGeneratedArtifacts(plan *Plan) error {
 		if err != nil {
 			return Configf("%v", err)
 		}
-		sc := state.GeneratedFileHeader(ToolVersion, "agentbox.toml") + conf
+		sc := state.GeneratedFileHeader("agentbox.toml") + conf
 		// The path is fixed by BuildPlan; this only fills it in. The sidecar
 		// bind-mounts it read-only, so it must be readable by the sidecar's
 		// unprivileged uid rather than 0600 like the rest of the box state.
@@ -167,40 +154,30 @@ func (c *Ctx) warnDrift(meta *state.BoxMeta, plan *Plan) {
 		drifted = append(drifted, fmt.Sprintf("backend (created on %s; %s would be selected now)", meta.Backend, plan.Reselect))
 	}
 	if len(drifted) > 0 {
-		// Naming the remedy is the point. A box is deliberately not rebuilt
-		// out from under a running agent, so drift is a warning -- but a
-		// warning that only reports a mismatch leaves the user re-running the
-		// same command and getting the same stale box.
+		// A box is deliberately not rebuilt out from under a running agent, so
+		// drift is a warning — but one that only reports a mismatch leaves the
+		// user re-running the same command against the same stale box, so it
+		// names the remedy.
 		fmt.Fprintf(c.Stderr, "warning: this box drifts from current configuration: %s\n"+
 			"  the box keeps running as built; `agentbox --recreate` rebuilds it from current configuration\n",
 			strings.Join(drifted, "; "))
 	}
-	if meta.ForceIsolation != "" {
-		fmt.Fprintf(c.Stderr, "warning: this box was created with --force-isolation %s and runs below the project's declared isolation floor\n", meta.ForceIsolation)
-	}
 	if meta.HostGatewayOnBridge && plan.Policy != nil && plan.Policy.Mode != "open" {
 		// The box has no route to the internet, but it does have one to this
-		// machine, and the proxy never sees it. That is a weaker property than
-		// the mode's name promises, so it is said every time rather than once.
+		// machine, and the proxy never sees it. That is weaker than the mode's
+		// name promises, so it is said every time rather than once.
 		fmt.Fprintf(c.Stderr, "warning: this box's bridge carries the host's own address: services bound on the\n"+
 			"  host (0.0.0.0) are reachable from inside the box, bypassing the egress proxy and its log.\n"+
-			"  The engine that created it could not make a bridge without one -- Docker 28+ can\n"+
+			"  The engine that created it could not make a bridge without one — Docker 28+ can\n"+
 			"  (gateway_mode_ipv4=isolated). Recreate the box on a newer engine to close it.\n")
 	}
 }
 
-// shouldBuildImage decides whether ensureUp builds before starting.
-//
-// --rebuild is honored whether or not the box already exists in the runtime.
-// The build used to sit inside the "not created yet" branch, which made
-// `agentbox --rebuild` on any existing box build nothing, print nothing and
-// exit 0 -- while the man page said it rebuilds the image before starting. It
-// happened to work only when paired with --recreate, which removes the
-// container first.
-//
-// A pinned [image].ref is never built by agentbox, so there is nothing to do
-// for a new box; asking for it explicitly is still routed to the build, where
-// it is refused by name rather than ignored.
+// shouldBuildImage decides whether ensureUp builds before starting. --rebuild
+// is honored whether or not the box already exists in the runtime. A pinned
+// [image].ref is never built, so there is nothing to do for a new box; asking
+// for it explicitly is still routed to the build, where it is refused by name
+// rather than ignored.
 func shouldBuildImage(rebuild, localBuild, created bool) bool {
 	return rebuild || (localBuild && !created)
 }

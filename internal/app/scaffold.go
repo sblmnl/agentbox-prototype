@@ -13,25 +13,18 @@ import (
 // a change to it the same way it reviews a change to the config.
 const DockerfileName = "agentbox.dockerfile"
 
-// ScaffoldConfig is what `agentbox init` writes to agentbox.toml.
+// ScaffoldConfig is what `agentbox init` writes to agentbox.toml. It sets
+// every required key, because agentbox has no defaults layer to fall back on.
+// The values are starting points the project owns from the moment they are
+// written, not policy agentbox keeps applying.
 //
-// It sets every required key, because agentbox has no defaults layer to fall
-// back on: what this file says is what the box gets, and what it does not say
-// is an error rather than a number agentbox picked. The values below are
-// starting points chosen once, here, in a file the project owns from the
-// moment it is written -- not policy agentbox keeps applying and can change
-// under a project in a later release.
-//
-// TestScaffoldSetsEveryRequiredKey parses this and compares it against
-// config.RequiredKeys(), so a new required key cannot ship without a line
-// here.
+// TestScaffoldSetsEveryRequiredKey compares this against config.RequiredKeys(),
+// so a new required key cannot land without a line here.
 const ScaffoldConfig = `# agentbox project configuration — see agentbox.toml(5)
 #
 # agentbox assumes nothing. Every value it acts on is in this file, and a
 # required key that is missing is an error naming the key rather than a
-# default agentbox chose for you. That is what makes this file the whole
-# story: nothing about the box changes because a release changed its mind.
-version = 1
+# default agentbox chose for you.
 
 [image]
 # The box's image is this project's. agentbox installs no toolchain and no
@@ -146,17 +139,12 @@ credentials.json
 secrets/
 `
 
-// CmdInit scaffolds agentbox.toml, agentbox.dockerfile and .agentignore.
+// CmdInit scaffolds agentbox.toml, agentbox.dockerfile and .agentignore. It is
+// the only command that writes to the workspace and the only one that runs
+// without a configuration.
 //
-// It is the only command that writes to the workspace, the only command that
-// runs without a configuration, and the answer to every "agentbox needs X and
-// it is not set" error: what it writes is a complete, working configuration
-// and an image to go with it, in the project's tree, where they can be read
-// and changed and reviewed.
-//
-// Nothing here is overwritten. Each of the three files is the project's, and a
-// scaffold that clobbers one is not a scaffold. That also makes init the way
-// an existing project picks up a piece it is missing.
+// Nothing here is overwritten: each file is the project's, which also makes
+// init the way an existing project picks up a piece it is missing.
 func (c *Ctx) CmdInit() error {
 	wrote := 0
 	write := func(name, content string) error {
@@ -192,15 +180,15 @@ func (c *Ctx) CmdInit() error {
 		return Usagef("%s already exists, and so does everything else init writes", cfgPath)
 	}
 	if cfgExists {
-		// The existing config is the project's and stays untouched, so the key
-		// that connects it to the image just written has to be named: writing
-		// it silently would be editing their file, and saying nothing would
-		// leave a Dockerfile nothing builds.
+		// The existing config stays untouched, so the key connecting it to the
+		// image just written has to be named: writing it silently would be
+		// editing their file, and saying nothing leaves a Dockerfile nothing
+		// builds.
 		c.Notef("%s already exists and was left alone; to use the image above, set:", cfgPath)
 		c.Notef("    [image]\n    dockerfile = %q", DockerfileName)
 		return nil
 	}
 	c.Notef("next: add what this project needs to %s and name the domains it may reach in [network].allow,", DockerfileName)
-	c.Notef("      then `agentbox config` for the effective merge and `agentbox --dry-run` for the plan")
+	c.Notef("      then `agentbox up` to build the box and `agentbox status` to see what is in force")
 	return nil
 }

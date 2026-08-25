@@ -10,26 +10,19 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// Layer names used in --origin output, lowest precedence first.
-//
-// Three layers, and the order is the whole contract: the user's own
-// configuration, the workspace's committed configuration, and the flags typed
-// at the prompt. Every one of them is a thing the user wrote. There is
-// deliberately no compiled-in defaults layer -- a value agentbox picked would
-// be a value nobody can see in a file, and the keys it would have covered are
-// required instead (required.go) -- and no system, environment or profile
-// layer, each of which was a place a value could come from that nobody thought
-// to look at.
+// Layer names, lowest precedence first: the user's own configuration, then
+// the workspace's committed one. Both are files a person wrote. There is
+// deliberately no compiled-in defaults layer — a value agentbox picked would
+// be one nobody can see in a file — so the keys it would have covered are
+// required instead (required.go).
 const (
 	LayerUser      = "user"
 	LayerWorkspace = "workspace"
-	LayerFlags     = "flags"
 )
 
 // LoadOptions carries the inputs that select and shape layers.
 type LoadOptions struct {
 	WorkspaceRoot string
-	ConfigFile    string // --config: replaces the workspace layer
 	UserConfigDir string // override for tests; "" = $XDG_CONFIG_HOME/agentbox
 }
 
@@ -71,8 +64,7 @@ func UserConfigDir() string {
 	return filepath.Join(home, ".config", "agentbox")
 }
 
-// Load merges all layers in precedence order. Flag overrides are applied by
-// the caller onto Result.Merged before Decode via ApplyFlags.
+// Load merges all layers in precedence order.
 func Load(opts LoadOptions) (*Result, error) {
 	res := &Result{Merged: NewMerged()}
 
@@ -95,8 +87,8 @@ func Load(opts LoadOptions) (*Result, error) {
 
 	// Workspace layer: exactly one file participates; both names present
 	// is an error.
-	wsFile := opts.ConfigFile
-	if wsFile == "" && opts.WorkspaceRoot != "" {
+	wsFile := ""
+	if opts.WorkspaceRoot != "" {
 		plain := filepath.Join(opts.WorkspaceRoot, "agentbox.toml")
 		hidden := filepath.Join(opts.WorkspaceRoot, ".agentbox.toml")
 		pOK := fileExists(plain)
@@ -121,24 +113,6 @@ func Load(opts LoadOptions) (*Result, error) {
 	return finish(res)
 }
 
-// ApplyFlags overlays CLI flag values (highest layer) and re-decodes.
-func (r *Result) ApplyFlags(tree map[string]any) error {
-	if len(tree) == 0 {
-		return nil
-	}
-	if errs := ValidateTree(tree); len(errs) > 0 {
-		return &SchemaError{Layer: LayerFlags, Errors: errs}
-	}
-	r.Merged.Apply(tree, LayerFlags)
-	r.Layers = append(r.Layers, LayerFlags)
-	fin, err := finish(r)
-	if err != nil {
-		return err
-	}
-	*r = *fin
-	return nil
-}
-
 func finish(res *Result) (*Result, error) {
 	cfg, err := Decode(res.Merged.Tree)
 	if err != nil {
@@ -152,17 +126,12 @@ func finish(res *Result) (*Result, error) {
 	if p := cfg.Image.Dockerfile; p != "" && !filepath.IsAbs(p) {
 		if base := layerFileDir(res.Merged.Origin["image.dockerfile"]); base != "" {
 			cfg.Image.Dockerfile = filepath.Join(base, p)
-		} else if wd, werr := os.Getwd(); werr == nil {
-			// Supplied by a non-file layer (flags): resolve against the
-			// current directory, the natural base for a CLI-supplied path.
-			cfg.Image.Dockerfile = filepath.Join(wd, p)
 		}
 	}
 	res.Warnings = res.Warnings[:0]
-	// Disclosure, not policy: these two are the settings whose consequences are
+	// Disclosure, not policy: these are the settings whose consequences are
 	// least visible from the outside, so they are named on every invocation
-	// whichever layer asked for them. Saying so is not agentbox having an
-	// opinion about the value -- it is refusing to let the value be silent.
+	// whichever layer asked for them.
 	if cfg.Security.VM.NestedDocker {
 		res.Warnings = append(res.Warnings,
 			"security.vm.nested_docker = true: the box is created with every capability and an open device cgroup (guest-local, behind the KVM barrier)")

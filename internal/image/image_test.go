@@ -163,11 +163,10 @@ func TestScaffoldRequirements(t *testing.T) {
 	}
 }
 
-// The scaffold installs a shell and nothing else. Every toolchain and every
-// agent agentbox used to install assumed a base image, a package manager and an
-// upstream layout that the next project changes; what a box contains is stated
-// by the project, in the file it owns, so nothing here may grow an installer
-// back.
+// The scaffold installs a shell and nothing else. An installer here would
+// assume a base image, a package manager and an upstream layout that the next
+// project changes; what a box contains is stated by the project, in the file
+// it owns.
 func TestScaffoldInstallsNoToolchainOrAgent(t *testing.T) {
 	df := Scaffold()
 	for _, forbid := range []string{

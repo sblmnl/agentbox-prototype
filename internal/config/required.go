@@ -7,24 +7,15 @@ import (
 )
 
 // agentbox assumes nothing. There is no built-in defaults layer: every value
-// it acts on is stated in a file the user owns, and a value that is not stated
-// is an error naming the key rather than a number agentbox picked.
+// it acts on is stated in a file the user owns, and a value that is not
+// stated is an error naming the key rather than a number agentbox picked.
+// "8g of memory", "proxy mode", "read_only_root = true" are not neutral
+// conveniences — they are decisions about someone else's machine, invisible
+// in their config.
 //
-// The reasoning is what a default actually is here. "8g of memory", "proxy
-// mode", "read_only_root = true" are not neutral conveniences -- they are
-// decisions about someone else's machine, made by this program, invisible in
-// their config, and changeable by a release they did not read. A box that
-// silently gained 4 CPUs or lost a hardening flag between versions is a box
-// nobody agreed to. Requiring the key costs one `agentbox init` and buys a
-// config whose text is the whole story.
-//
-// Absence still means something for a *collection*: no [network].allow is no
-// allowed domain, no [image].build_args is no build arg. That is not a default
-// value, it is an empty set, and it cannot grow behind anyone's back -- so
-// collections are not listed here.
+// Collections are exempt: an absent [network].allow is an empty set, not a
+// default, and it cannot grow behind anyone's back.
 var requiredKeys = []string{
-	"version",
-
 	// What a bare `agentbox` runs.
 	"box.default_command",
 
@@ -68,10 +59,9 @@ var requiredKeys = []string{
 	"masking.files_readonly",
 }
 
-// MissingError lists every required key that no layer set. It is one error
-// rather than the first one found: a config written by hand is missing several
-// keys at once, and reporting them one invocation at a time is a chore agentbox
-// would be imposing on purpose.
+// MissingError lists every required key that no layer set — one error rather
+// than the first one found, since a hand-written config is missing several at
+// once.
 type MissingError struct {
 	Keys  []string
 	Files []string // the config files that did participate, for the message

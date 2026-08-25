@@ -19,32 +19,27 @@ import (
 )
 
 // Plan is the full "what would this do" for the workspace's box. Building a
-// plan never creates or starts anything, which is what lets --dry-run answer
-// the question honestly: the plan printed is the plan enacted.
+// plan never creates or starts anything.
 type Plan struct {
-	Key          string               `json:"key"`
-	ResourceName string               `json:"resource_name"` // see ResourceNameFor
-	TreeRoot     string               `json:"tree_root"`
-	Backend      backend.Availability `json:"backend"`
+	Key          string
+	ResourceName string // see ResourceNameFor
+	TreeRoot     string
+	Backend      backend.Availability
 	// Reselect names the backend selection would pick from current
-	// configuration when that is not the one this plan is enacted through --
-	// which is to say, when an existing box was created on another. It is
-	// reported as drift; it never changes the plan, because a box is enacted
-	// through the backend it was created on.
-	Reselect     string                  `json:"reselect,omitempty"`
-	Floor        string                  `json:"isolation_floor"`
-	Forced       string                  `json:"force_isolation,omitempty"`
-	Image        image.Resolution        `json:"image"`
-	BuildArgs    map[string]string       `json:"build_args,omitempty"`
-	MaskMode     string                  `json:"mask_mode"`
-	Masks        *mask.Set               `json:"masks"`
-	Policy       *netpol.Policy          `json:"policy"`
-	GuestWorkdir string                  `json:"guest_workdir"`
-	Env          map[string]string       `json:"env"`
-	Warnings     []string                `json:"warnings,omitempty"`
-	Spec         *backend.BoxSpec        `json:"-"`
-	Matcher      func(string, bool) bool `json:"-"`
-	MaskSources  []mask.SourceBlob       `json:"-"`
+	// configuration when that is not the one this plan is enacted through:
+	// an existing box was created on another. It is reported as drift and
+	// never changes the plan.
+	Reselect     string
+	Image        image.Resolution
+	BuildArgs    map[string]string
+	MaskMode     string
+	Masks        *mask.Set
+	Policy       *netpol.Policy
+	GuestWorkdir string
+	Env          map[string]string
+	Warnings     []string
+	Spec         *backend.BoxSpec
+	MaskSources  []mask.SourceBlob
 }
 
 // seamProbe is a test seam over share.SeamAvailable: whether this host
@@ -92,27 +87,10 @@ func ResourceNameFor(slug, key string) string {
 // touching runtime state.
 func (c *Ctx) BuildPlan() (*Plan, error) { return c.buildPlan(false) }
 
-// BuildPlanLenient is for the inspection paths (`config`, `--dry-run`), which
-// answer "what would this do" and must work before any backend exists.
-// Selection failure degrades to a hypothetical backend at the floor tier
-// instead of exit 69; creation paths stay strict.
+// BuildPlanLenient is for `status`, which reports on a box and must work
+// before any backend exists. Selection failure degrades to a hypothetical
+// backend at the floor tier instead of exit 69; creation paths stay strict.
 func (c *Ctx) BuildPlanLenient() (*Plan, error) { return c.buildPlan(true) }
-
-// planFor picks the strictness a command needs: lenient under --dry-run,
-// strict otherwise.
-//
-// A dry run changes nothing, so refusing to produce one is refusing to answer
-// a question. The box whose backend has since gone missing -- Docker stopped
-// after the box was created -- is exactly when "what would this do" is worth
-// asking, and exiting 69 with no plan there hides the answer behind the
-// problem the user is trying to diagnose. The refusal is not lost: the plan
-// reports the unsatisfiable floor as a warning of its own.
-func (c *Ctx) planFor() (*Plan, error) {
-	if c.Opts.DryRun {
-		return c.BuildPlanLenient()
-	}
-	return c.BuildPlan()
-}
 
 // recordedBackend returns the availability of the backend this workspace's
 // existing box was created on, if there is one and this invocation is not
@@ -141,25 +119,12 @@ func (c *Ctx) recordedBackend() (backend.Availability, bool) {
 
 func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	cfg := c.Cfg.Config
-	p := &Plan{Floor: cfg.Security.MinIsolation}
+	p := &Plan{}
 
 	// Backend selection.
 	floor := backend.Tier(cfg.Security.MinIsolation)
-	forced := backend.Tier("")
-	if c.Opts.ForceIsolation != "" {
-		// Recorded only where it actually lowers the floor. --force-isolation
-		// vm on a container-floor project raises it, which is not the thing
-		// the recorded override exists to warn about on every invocation, and
-		// saying "this box runs BELOW the declared floor" about it would be
-		// false.
-		forced = backend.Tier(c.Opts.ForceIsolation)
-		if !backend.Meets(forced, floor) {
-			p.Forced = c.Opts.ForceIsolation
-		}
-	}
 	av, err := backend.Select(backend.SelectionInput{
 		Floor:          floor,
-		ForcedTier:     forced,
 		RequestedName:  cfg.Security.Backend,
 		Availabilities: c.Availabilities(),
 	})
@@ -179,18 +144,14 @@ func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	}
 
 	// Selection is a creation-time decision, frozen in the box's meta.json:
-	// an existing box is enacted through the backend it was created on, so the
-	// plan -- and every tier-dependent field of the spec built from it -- has
-	// to describe *that* backend rather than the one selection picks today.
-	// Re-selecting on every invocation is how a host that gained a Kata
-	// runtime came to hand the container backend a vm-tier spec, and fail
-	// creating a box over a change the user never made. --recreate is the one
-	// case that re-selects, because rebuilding from current configuration is
-	// exactly what it is for.
+	// an existing box is enacted through the backend it was created on, so
+	// the plan — and every tier-dependent field of the spec built from it —
+	// describes that backend rather than the one selection picks today.
+	// --recreate is the one case that re-selects.
 	if pinned, ok := c.recordedBackend(); ok {
 		if pinned.Name != av.Name {
 			p.Reselect = av.Name
-			if !lenient && !backend.Meets(pinned.Tier, floor) && forced == "" {
+			if !lenient && !backend.Meets(pinned.Tier, floor) {
 				return nil, Unavailablef(
 					"this box was created on backend %q (tier %s), which is below the isolation floor %q this project now declares.\n"+
 						"`agentbox --recreate` rebuilds it on a backend that meets the floor (its persistent home is kept).",
@@ -201,10 +162,9 @@ func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	}
 	p.Backend = av
 
-	// The box mounts the workspace itself. There is no separate tree to
-	// materialize: a second box on the same project is a second workspace
-	// root (`git worktree add`), which agentbox sees as a different project
-	// entirely and gives its own box, branch and all.
+	// The box mounts the workspace itself. A second box on the same project
+	// is a second workspace root (`git worktree add`), which agentbox sees as
+	// a different project entirely.
 	p.TreeRoot = c.Workspace
 	p.Key = c.Key
 	p.ResourceName = ResourceNameFor(c.Slug, c.Key)
@@ -218,31 +178,25 @@ func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	if maskWarn != "" {
 		p.Warnings = append(p.Warnings, maskWarn)
 	}
-	if c.Opts.NoMask {
-		p.Masks = &mask.Set{TreeRoot: p.TreeRoot, Mode: maskMode}
-		p.Warnings = append(p.Warnings, "--no-mask: the mask set is empty by explicit request")
-	} else {
-		userGlobal := filepath.Join(config.UserConfigDir(), "agentignore")
-		// One read serves every layer: the matcher compiled here and the
-		// pattern contents frozen into the share daemon spec under filter
-		// mode come from the same bytes, so they cannot diverge.
-		blobs, err := mask.ReadSources(userGlobal, p.TreeRoot, cfg.Masking.IgnoreFiles)
-		if err != nil {
-			return nil, Configf("%v", err)
-		}
-		matcher, sources, err := mask.MatcherFromSources(blobs)
-		if err != nil {
-			return nil, Configf("%v", err)
-		}
-		p.MaskSources = blobs
-		set, err := mask.Compute(p.TreeRoot, matcher, maskMode, sources)
-		if err != nil {
-			return nil, Softwaref("computing mask set: %v", err)
-		}
-		set.TreeRoot = p.TreeRoot
-		p.Masks = set
-		p.Matcher = mask.FilterFn(matcher)
+	userGlobal := filepath.Join(config.UserConfigDir(), "agentignore")
+	// One read serves every layer: the matcher compiled here and the pattern
+	// contents frozen into the share daemon spec under filter mode come from
+	// the same bytes, so they cannot diverge.
+	blobs, err := mask.ReadSources(userGlobal, p.TreeRoot, cfg.Masking.IgnoreFiles)
+	if err != nil {
+		return nil, Configf("%v", err)
 	}
+	matcher, sources, err := mask.MatcherFromSources(blobs)
+	if err != nil {
+		return nil, Configf("%v", err)
+	}
+	p.MaskSources = blobs
+	set, err := mask.Compute(p.TreeRoot, matcher, maskMode, sources)
+	if err != nil {
+		return nil, Softwaref("computing mask set: %v", err)
+	}
+	set.TreeRoot = p.TreeRoot
+	p.Masks = set
 
 	// Egress policy.
 	pol, err := netpol.Resolve(cfg.Network.Mode, cfg.Network.Allow, cfg.Network.Deny, cfg.Network.Audit)
@@ -251,10 +205,9 @@ func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	}
 	p.Policy = pol
 
-	// Image. A project that names none is an error, not a project agentbox
-	// picks one for. The build arguments are resolved first because the tag
-	// is derived from them as well as from the Dockerfile: the same file built
-	// with AGENTBOX_GUEST_ROOT=allow is a different image.
+	// Image. Build arguments are resolved first because the tag derives from
+	// them as well as from the Dockerfile: the same file built with
+	// AGENTBOX_GUEST_ROOT=allow is a different image.
 	guestRoot := av.Tier == backend.TierVM && cfg.Security.VM.GuestRoot == "allow"
 	p.BuildArgs = BuildArgsFor(cfg, guestRoot)
 	img, err := image.Resolve(cfg, p.BuildArgs)
@@ -264,15 +217,14 @@ func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	p.Image = img
 	p.Warnings = append(p.Warnings, p.Image.Warnings...)
 
-	// Environment: [variables] and passthrough, plus the proxy variables in
-	// both casings. Nothing is added on the box's behalf -- no telemetry
-	// opt-outs, no tool-specific variables. A variable the box sees is one
-	// this project asked for.
+	// Environment: [variables] and passthrough. Nothing is added on the box's
+	// behalf — no telemetry opt-outs, no tool-specific variables. A variable
+	// the box sees is one this project asked for.
 	env := map[string]string{}
 	for k, v := range cfg.Variables {
 		env[k] = v
 	}
-	for _, k := range append(append([]string{}, cfg.Passthrough...), c.Opts.EnvPassthrough...) {
+	for _, k := range cfg.Passthrough {
 		if v, ok := lookupEnviron(k); ok {
 			env[k] = v
 		}

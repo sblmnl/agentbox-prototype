@@ -59,7 +59,7 @@ no setup step inside it:
 
 ```console
 $ make dev-image            # on the host, once (~5 min)
-$ agentbox claude           # or `agentbox shell`, or any command
+$ agentbox claude           # or `agentbox bash -l`, or any command
 ```
 
 The nested engine comes up with the box. `agentbox-dev-init` is the base
@@ -214,7 +214,7 @@ distinguishes those two states (`/proc/misc` is the kernel's own answer) and
 Where that leaves the vm tier:
 
 - Everything up to box creation — selection, the plan, the image, the mask
-  set, the policy, `--dry-run --json` — is exercised at both tiers from here.
+  set and the policy — is exercised at both tiers from here.
 - Creating and entering a nested vm-tier box needs a host that gives this box
   KVM: a Kata configuration using a guest kernel with the KVM driver, on a
   host with nested virtualization on. Absent that, run the vm-tier suites

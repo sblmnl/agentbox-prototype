@@ -1,4 +1,4 @@
-.TH AGENTBOX.TOML 5 "2026-08-10" "agentbox 0.0.1-dev" "File Formats"
+.TH AGENTBOX.TOML 5 "2026-08-23" "agentbox" "File Formats"
 .SH NAME
 agentbox.toml \- agentbox project configuration
 .SH SYNOPSIS
@@ -8,8 +8,8 @@ agentbox.toml \- agentbox project configuration
 .br
 .B $XDG_CONFIG_HOME/agentbox/config.toml
 .SH DESCRIPTION
-agentbox is configured by TOML files merged in three layers, lowest
-precedence first \(em and every one of them is written by a person:
+agentbox is configured by TOML files merged in two layers, lowest precedence
+first \(em and both of them are written by a person:
 .PP
 .RS
 .IP 1. 4
@@ -21,18 +21,15 @@ Workspace:
 or
 .B .agentbox.toml
 in the workspace root. Having both is an error.
-.IP 3. 4
-Flags on the command line.
 .RE
 .PP
 There is deliberately no built-in defaults layer: a value agentbox picked
 would be a value nobody can see in a file, so the keys it would have covered
 are required instead and a missing one is an error naming it. There is no
-system layer, no environment-variable layer and no profile layer either \(em
-each was one more place a value could come from that nobody thought to look
-at.
-.B agentbox config --origin
-attributes every key to the layer that set it.
+system layer, no environment-variable layer, no profile layer and no flag
+layer either \(em each is one more place a value could come from that nobody
+thinks to look at. Every value the box runs under is in one of the two files
+above.
 .PP
 Scalars replace. Tables merge key-wise. Arrays append, with two escapes:
 .B "!reset"
@@ -87,14 +84,13 @@ true, false
 .RE
 .PP
 Tightening is silent: a project asking for a stronger box is a project
-configuration doing its job. A flag both overrides the workspace value and
-clears the warning, because a flag is typed by the person at the prompt.
+configuration doing its job. No flag silences the warning, because no flag
+reaches the key: the way to disagree with a repository's configuration is to
+edit a file.
 .PP
 .B network.allow
 is not ranked \(em declaring the registries a project needs is the ordinary
-case. Use
-.B agentbox config --origin
-to see where a domain came from.
+case.
 .PP
 Two settings are disclosed on every invocation whichever layer set them,
 because their consequences are least visible from outside the box:
@@ -116,7 +112,7 @@ or
 .B [variables]
 is an empty set, which is not a default and cannot grow behind anyone's back.
 .nf
-version = 1                      # required; only 1 is supported
+
 
 [box]
 default_command = ["bash", "-l"]

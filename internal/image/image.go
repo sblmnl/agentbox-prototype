@@ -1,16 +1,13 @@
 // Package image resolves which image a box runs and renders the baseline
 // Dockerfile `agentbox init` hands a project.
 //
-// agentbox composes no image. There is no base to layer on, no package list to
-// merge, no toolchain and no agent -- and no generated Dockerfile at all. A
-// project states its image in [image].dockerfile (a file it owns, which
-// agentbox builds verbatim) or [image].ref (an image it built elsewhere, which
-// agentbox uses verbatim), and a project that states neither is an error, not
-// a project agentbox picks something for.
+// agentbox composes no image: no base to layer on, no package list to merge,
+// no toolchain, no agent, no generated Dockerfile. A project states its image
+// in [image].dockerfile (a file it owns, built verbatim) or [image].ref (an
+// image built elsewhere, used verbatim); stating neither is an error.
 //
-// The one Dockerfile agentbox knows how to write is Scaffold's, and it writes
-// it once, into the project's tree, where it is reviewable and editable and
-// stops being agentbox's. Nothing reads it back.
+// The one Dockerfile agentbox knows how to write is Scaffold's, written once
+// into the project's tree and never read back.
 package image
 
 import (
@@ -73,14 +70,12 @@ func (ErrNoImage) Error() string {
 // otherwise a build of the project's own [image].dockerfile, otherwise an
 // error.
 //
-// buildArgs is the complete set the build will be given -- AGENTBOX_UID,
-// AGENTBOX_GID and AGENTBOX_GUEST_ROOT as well as the project's own
-// [image].build_args -- because the tag has to identify the image the build
-// would produce, not the file it would produce it from. The scaffolded
-// Dockerfile branches on AGENTBOX_GUEST_ROOT to install sudo setuid with
-// NOPASSWD:ALL, so a tag keyed on contents alone let a box built under the vm
-// tier be reused verbatim under the container tier, where root is not a
-// boundary, with no build and no warning.
+// buildArgs is the complete set the build will be given, because the tag has
+// to identify the image the build would produce, not the file it would produce
+// it from. The scaffolded Dockerfile branches on AGENTBOX_GUEST_ROOT to
+// install sudo setuid NOPASSWD:ALL, so a tag keyed on contents alone would let
+// an image built for the vm tier be reused under the container tier, where
+// root is not a boundary.
 func Resolve(cfg *config.Config, buildArgs map[string]string) (Resolution, error) {
 	if cfg.Image.Ref != "" {
 		res := Resolution{Ref: cfg.Image.Ref, Source: "config-ref"}

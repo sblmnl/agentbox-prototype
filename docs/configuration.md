@@ -42,25 +42,21 @@ is no build args. An empty set cannot grow behind your back; a default can.
 
 ## Layers
 
-Three layers, merged lowest to highest — and every one of them is something you
+Two layers, merged lowest to highest — and both of them are something you
 wrote:
 
 | # | Layer | Location |
 |---|---|---|
 | 1 | user | `$XDG_CONFIG_HOME/agentbox/config.toml` (default `~/.config/agentbox/config.toml`) |
 | 2 | workspace | `agentbox.toml` or `.agentbox.toml` in the workspace root |
-| 3 | flags | command line |
 
-There is deliberately no system layer, no environment-variable layer, and no
-profile layer. Each was one more place a value could come from that nobody
-thought to look at; three layers is the whole story, and
-`agentbox config --origin` attributes every key to the one that set it.
+There is deliberately no system layer, no environment-variable layer, no
+profile layer and no flag layer. Each is one more place a value could come
+from that nobody thinks to look at. Two files is the whole story: everything
+the box runs under is written down where a reviewer can read it, rather than
+half in a file and half in whatever someone typed at the prompt.
 
-A required key may be satisfied by any of them, including a flag: `--network
-off` supplies `network.mode` for that invocation, because a flag is as explicit
-as a file — someone typed it.
-
-`-c FILE` replaces the workspace layer with a file of your choosing.
+A required key is satisfied by a file and by nothing else.
 
 ### Merge semantics
 
@@ -95,15 +91,12 @@ Ranked keys, loosest value first:
 | `security.vm.nested_docker` | `true` → `false` |
 
 Tightening is silent — a project asking for a stronger box is a project
-config doing its job. A flag both overrides the workspace value and clears
-the warning, because a flag is typed by the person at the prompt. Only
-`security.min_isolation` and `network.mode` have such a flag
-(`--min-isolation`, `--network`); for the rest the warning names no flag,
-because `--config` replaces the whole workspace layer rather than one key.
+config doing its job. No flag silences the warning, because no flag reaches
+the key: if you disagree with a repository's configuration, edit your own
+layer or the repository's.
 
 `network.allow` is **not** ranked: declaring the registries a project needs is
-the ordinary case for a project config. Use `agentbox config --origin` to see
-where any domain came from.
+the ordinary case for a project config.
 
 Two settings are disclosed on **every** invocation whichever layer set them,
 because their consequences are the least visible from outside the box:
@@ -118,7 +111,7 @@ Every key below is the complete set. Unknown keys are a **hard error**
 (exit 78) on every machine — a silently ignored key is a security bug.
 
 ```toml
-version = 1                      # required; only 1 is supported
+
 
 [box]
 default_command = ["bash", "-l"] # what bare `agentbox` runs
@@ -261,9 +254,11 @@ The weakest tier the project accepts. If no available backend meets it,
 agentbox exits **69** naming what is missing rather than running somewhere
 weaker.
 
-`--min-isolation` may raise the floor for one invocation but never lower it.
-Lowering requires `--force-isolation TIER`, which is recorded in the box's
-metadata and warned about on **every** subsequent invocation.
+Nothing lowers the floor. There is no flag for it: a project that declares
+`vm` and runs on a host without a Kata runtime gets exit 69 every time, until
+either the config changes or the host does. Selection is also frozen at
+creation — a box is enacted through the backend it was created on, and
+`--recreate` is the only thing that re-selects.
 
 ### `security.mask_mode`
 
@@ -377,6 +372,6 @@ listings at all.
 `.git` is deliberately absent from the scaffolded patterns: masking it would
 break every tool the agent needs.
 
-`--no-mask` disables masking for one invocation and warns loudly. There is
-no configuration key for it: turning masking off should require saying so at
-the prompt, every time.
+There is no way to turn masking off — no flag, and no configuration key. A
+box either gets the mask set its patterns produce or it does not start. To
+stop masking a path, stop matching it.

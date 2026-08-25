@@ -97,11 +97,9 @@ func BuildView(treeRoot, viewRoot string, ops []MountOp) error {
 // unconditionally.
 //
 // The mountpoint check is what makes that idempotence real for an
-// unprivileged process. umount(2) checks CAP_SYS_ADMIN *before* it checks
+// unprivileged process: umount(2) checks CAP_SYS_ADMIN *before* it checks
 // whether the path is a mount at all, so unmounting a plain directory as a
-// normal user returns EPERM rather than the EINVAL this used to treat as
-// "nothing mounted" -- which made `rm` fail on every filter-mode box whose
-// share daemon had already retracted its own mount.
+// normal user returns EPERM, not EINVAL.
 func TeardownView(viewRoot string) error {
 	if IsMountPoint(viewRoot) {
 		err := syscall.Unmount(viewRoot, syscall.MNT_DETACH)

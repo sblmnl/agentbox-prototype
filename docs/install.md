@@ -35,9 +35,9 @@ to a container or VM backend. This guide covers both.
 | **To build** | Go ≥ 1.22 to compile; the repo's toolchain is pinned to Go 1.26 in `go.mod`. |
 
 None of the runtimes is a hard dependency of the *binary* — building
-agentbox on a machine with no runtime succeeds, and `agentbox version` then
-tells you what's missing. This is deliberate: putting agentbox on a cloud VM
-must not drag in a hypervisor stack it can't use.
+agentbox on a machine with no runtime succeeds, and the first command that
+needs one names what is missing. This is deliberate: putting agentbox on a
+cloud VM must not drag in a hypervisor stack it can't use.
 
 ## Build from source
 
@@ -104,7 +104,7 @@ Choose this tier (`min_isolation = "vm"`) when you want a hypervisor
 boundary rather than a shared kernel. It needs:
 
 - **KVM**: `/dev/kvm` present — bare metal, or a VM with nested
-  virtualization enabled. `agentbox version` reports whether the tier is available.
+  virtualization enabled. `agentbox status`, in a project, reports the tier in force.
 - **Kata Containers** driven through Docker (runtimes `kata`, `kata-qemu`,
   `kata-clh`). See [why Docker only](#why-docker-only-for-this-tier) for why
   it is the only supported option.
@@ -113,7 +113,7 @@ boundary rather than a shared kernel. It needs:
   agentbox **warns** that a guest-root process could unmount them — no
   silent weakening, but a real caveat.
 
-`agentbox version` lists every backend
+`agentbox status` names the backend in force; an unsatisfiable floor exits 69 naming every backend
 found. Where a host has more than one, `runtime = "auto"` takes the first in
 preference order (`kata`, `kata-qemu`, `kata-clh`; docker before podman);
 set `[security.vm].runtime` or `.hypervisor` explicitly to pin another. A
@@ -156,7 +156,7 @@ the rootless path is therefore `filter`, which is also the stronger mode.
 
 Follow the upstream install docs for
 [Kata Containers](https://katacontainers.io/); then confirm with
-`agentbox version`, which lists each backend, its tier, and whether it's
+`agentbox status` in a project directory, which names the backend and tier
 available.
 
 #### Why Docker only for this tier
@@ -177,8 +177,8 @@ configuration key at all: a value that parses, selects, creates a box and
 then cannot be entered is worse than no value. If podman is the only thing
 installed, the `vm` tier reports itself unavailable and says why, and
 `min_isolation = "vm"` exits 69. Install Docker with a Kata runtime, or
-lower the floor deliberately with `--force-isolation container` — which is
-recorded in the box's metadata and warned about on every invocation.
+change `min_isolation` in the config — there is no flag that lowers the
+floor, so dropping a tier is an edit somebody reviews.
 
 Podman support for this tier is wanted; it is blocked upstream, not
 declined.
@@ -200,24 +200,16 @@ $ man agentbox
 ## Verify the install
 
 ```console
-$ agentbox version
+$ agentbox -h
 ```
 
-`agentbox version` lists each backend, its tier, and whether it is available
-— and if not, why, with what would fix it.
+In a project directory, `agentbox status` reports the box: the backend and
+tier in force, the mask mode and how many paths it hides, the egress mode and
+how many domains it allows, and any drift from current configuration. It
+never creates a box, so it is safe to run before anything exists.
 
-In a project directory, `agentbox --dry-run` is the preflight check: it
-builds the complete plan and changes nothing, so it answers what the agent
-would see and reach before anything is created.
-
-```console
-$ agentbox --dry-run --json
-```
-
-That publishes the resolved backend and tier, the full mask set, the
-effective egress allowlist, the image reference, and the guest working
-directory. `agentbox config --origin` shows where every key came from, and
-`agentbox status` reports an existing box's state and any drift.
+If no available backend meets the project's `min_isolation`, agentbox exits
+69 naming each tier and why it is unavailable.
 
 ## First run
 
@@ -225,7 +217,8 @@ directory. `agentbox config --origin` shows where every key came from, and
 $ cd ~/src/myapp
 $ agentbox init                  # agentbox.toml + agentbox.dockerfile + .agentignore
 $ $EDITOR agentbox.dockerfile    # your toolchain, your agent: agentbox installs neither
-$ agentbox --dry-run             # the full plan: masks, egress, backend
+$ agentbox up                    # build the image and start the box
+$ agentbox status                # what is actually in force
 $ agentbox claude                # run the agent in the box
 ```
 
@@ -264,8 +257,8 @@ then delete the state directory if you want no trace left.
 
 | Symptom | Cause & fix |
 |---|---|
-| `exit 69`, "isolation floor unsatisfiable" | No available backend meets `min_isolation`. Run `agentbox version` to see why each tier is unavailable; install or fix the runtime for that tier, or lower the floor deliberately with `--force-isolation` (recorded in box metadata and warned every run). |
-| `exit 78`, invalid config | Static validation failed — an unknown key, or a backend-scoped key in the wrong section (`[security.container]` vs `[security.vm]`). These are hard errors on every machine. Run `agentbox config --origin` to see where each key came from. |
+| `exit 69`, "isolation floor unsatisfiable" | No available backend meets `min_isolation`. The message names each tier and why it is unavailable; install or fix the runtime for that tier, or change `min_isolation` in the config. There is no flag that lowers the floor. |
+| `exit 78`, invalid config | Static validation failed — an unknown key, or a backend-scoped key in the wrong section (`[security.container]` vs `[security.vm]`). These are hard errors on every machine, and the message names the key. |
 | `exit 64`, usage error | Bad flags or an unknown subcommand. |
 | agentbox warns the vm mask view is guest-side | agentbox lacks `CAP_SYS_ADMIN`. Grant it so the mask view is constructed host-side; otherwise a guest-root process could unmount it. |
 | Git operations fail inside the box | Proxy-mode egress carries HTTPS, not SSH. Switch the remote to an HTTPS URL, or add the needed host to the network allowlist. `agentbox logs --denied` shows what was refused. |

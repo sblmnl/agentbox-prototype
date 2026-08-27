@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,31 +15,31 @@ import (
 	"github.com/sblmnl/agentbox/internal/mask"
 	"github.com/sblmnl/agentbox/internal/netpol"
 	"github.com/sblmnl/agentbox/internal/share"
-	"github.com/sblmnl/agentbox/internal/tree"
 	"github.com/sblmnl/agentbox/internal/workspace"
 )
 
-// Plan is the full "what would this do" for one box (--dry-run and the
-// inspection commands). Building a plan never creates or starts anything.
+// Plan is the full "what would this do" for the workspace's box. Building a
+// plan never creates or starts anything.
 type Plan struct {
-	BoxID        string                  `json:"box_id"`
-	Instance     string                  `json:"instance"`
-	ResourceName string                  `json:"resource_name"` // see ResourceNameFor
-	TreeMode     string                  `json:"tree_mode"`
-	TreeRoot     string                  `json:"tree_root"`
-	Backend      backend.Availability    `json:"backend"`
-	Floor        string                  `json:"isolation_floor"`
-	Forced       string                  `json:"force_isolation,omitempty"`
-	Image        image.Resolution        `json:"image"`
-	MaskMode     string                  `json:"mask_mode"`
-	Masks        *mask.Set               `json:"masks"`
-	Policy       *netpol.Policy          `json:"policy"`
-	GuestWorkdir string                  `json:"guest_workdir"`
-	Env          map[string]string       `json:"env"`
-	Warnings     []string                `json:"warnings,omitempty"`
-	Spec         *backend.BoxSpec        `json:"-"`
-	Matcher      func(string, bool) bool `json:"-"`
-	MaskSources  []mask.SourceBlob       `json:"-"`
+	Key          string
+	ResourceName string // see ResourceNameFor
+	TreeRoot     string
+	Backend      backend.Availability
+	// Reselect names the backend selection would pick from current
+	// configuration when that is not the one this plan is enacted through:
+	// an existing box was created on another. It is reported as drift and
+	// never changes the plan.
+	Reselect     string
+	Image        image.Resolution
+	BuildArgs    map[string]string
+	MaskMode     string
+	Masks        *mask.Set
+	Policy       *netpol.Policy
+	GuestWorkdir string
+	Env          map[string]string
+	Warnings     []string
+	Spec         *backend.BoxSpec
+	MaskSources  []mask.SourceBlob
 }
 
 // seamProbe is a test seam over share.SeamAvailable: whether this host
@@ -75,43 +74,57 @@ func resolveMaskMode(mode string, tier backend.Tier) (resolved, warning string, 
 	}
 }
 
-// BuildPlan computes everything needed to create or inspect a box without
-// touching runtime state. instance may be "" for "the box that would be
-// created"; existingTreeRoot overrides tree resolution for an existing box.
 // ResourceNameFor derives the engine resource name for a box. It is the
-// single derivation: prune decides what the engine holds that no box claims
-// by matching against this, and a second copy that drifted would let it
-// treat a live box's container as an orphan.
-func ResourceNameFor(slug, key, instance string) string {
+// single derivation: teardown decides what the engine holds for this box by
+// matching against it, and a second copy that drifted would let it miss a
+// live container or claim someone else's.
+func ResourceNameFor(slug, key string) string {
 	digest := key[strings.LastIndex(key, "-")+1:]
-	return backend.ResourcePrefix + identity.TruncateForLimit(slug, digest, instance, 63)
+	return backend.ResourcePrefix + identity.TruncateForLimit(slug, digest, 63)
 }
 
-func (c *Ctx) BuildPlan(instance, treeMode, existingTreeRoot string) (*Plan, error) {
-	return c.buildPlan(instance, treeMode, existingTreeRoot, false)
+// BuildPlan computes everything needed to create or inspect the box without
+// touching runtime state.
+func (c *Ctx) BuildPlan() (*Plan, error) { return c.buildPlan(false) }
+
+// BuildPlanLenient is for `status`, which reports on a box and must work
+// before any backend exists. Selection failure degrades to a hypothetical
+// backend at the floor tier instead of exit 69; creation paths stay strict.
+func (c *Ctx) BuildPlanLenient() (*Plan, error) { return c.buildPlan(true) }
+
+// recordedBackend returns the availability of the backend this workspace's
+// existing box was created on, if there is one and this invocation is not
+// about to replace it.
+func (c *Ctx) recordedBackend() (backend.Availability, bool) {
+	if c.Opts.Recreate || c.Store == nil || !c.Store.BoxExists(c.Key) {
+		return backend.Availability{}, false
+	}
+	meta, err := c.Store.LoadBox(c.Key)
+	if err != nil {
+		return backend.Availability{}, false
+	}
+	for _, av := range c.Availabilities() {
+		if av.Name == meta.Backend {
+			// Availability is reported whether or not the backend works here;
+			// an unavailable one produces the honest error in activeBackend,
+			// which names the backend and what would restore it.
+			return av, true
+		}
+	}
+	return backend.Availability{
+		Name: meta.Backend, Tier: backend.Tier(meta.Tier),
+		Reason: "this box records a backend this build does not implement",
+	}, true
 }
 
-// BuildPlanLenient is for the inspection commands (config, mounts,
-// masks, doctor answer "what would this do" and must work before any
-// backend exists). Selection failure degrades to a hypothetical backend at
-// the floor tier instead of exit 69; creation paths stay strict.
-func (c *Ctx) BuildPlanLenient(instance, treeMode, existingTreeRoot string) (*Plan, error) {
-	return c.buildPlan(instance, treeMode, existingTreeRoot, true)
-}
-
-func (c *Ctx) buildPlan(instance, treeMode, existingTreeRoot string, lenient bool) (*Plan, error) {
+func (c *Ctx) buildPlan(lenient bool) (*Plan, error) {
 	cfg := c.Cfg.Config
-	p := &Plan{Instance: instance, Floor: cfg.Security.MinIsolation}
+	p := &Plan{}
 
 	// Backend selection.
-	forced := backend.Tier("")
-	if c.Opts.ForceIsolation != "" {
-		forced = backend.Tier(c.Opts.ForceIsolation)
-		p.Forced = c.Opts.ForceIsolation
-	}
+	floor := backend.Tier(cfg.Security.MinIsolation)
 	av, err := backend.Select(backend.SelectionInput{
-		Floor:          backend.Tier(cfg.Security.MinIsolation),
-		ForcedTier:     forced,
+		Floor:          floor,
 		RequestedName:  cfg.Security.Backend,
 		Availabilities: c.Availabilities(),
 	})
@@ -124,67 +137,37 @@ func (c *Ctx) buildPlan(instance, treeMode, existingTreeRoot string, lenient boo
 			return nil, Unavailablef("%s", nb.Error())
 		}
 		av = backend.Availability{
-			Name: "none", Tier: backend.Tier(cfg.Security.MinIsolation),
+			Name: "none", Tier: floor,
 			Available: false, Reason: nb.Error(),
 		}
 		p.Warnings = append(p.Warnings, "no backend satisfies the isolation floor on this host; the plan below assumes the floor tier ("+nb.Error()+")")
 	}
+
+	// Selection is a creation-time decision, frozen in the box's meta.json:
+	// an existing box is enacted through the backend it was created on, so
+	// the plan — and every tier-dependent field of the spec built from it —
+	// describes that backend rather than the one selection picks today.
+	// --recreate is the one case that re-selects.
+	if pinned, ok := c.recordedBackend(); ok {
+		if pinned.Name != av.Name {
+			p.Reselect = av.Name
+			if !lenient && !backend.Meets(pinned.Tier, floor) {
+				return nil, Unavailablef(
+					"this box was created on backend %q (tier %s), which is below the isolation floor %q this project now declares.\n"+
+						"`agentbox --recreate` rebuilds it on a backend that meets the floor (its persistent home is kept).",
+					pinned.Name, pinned.Tier, floor)
+			}
+		}
+		av = pinned
+	}
 	p.Backend = av
 
-	// Tree resolution.
-	boxes, _ := c.Store.ListBoxes(c.Key)
-	isGit := tree.IsGitRepo(c.Workspace)
-	mode := treeMode
-	if mode == "" {
-		mode = cfg.Workspace.TreeMode
-	}
-	mode = tree.ResolveAuto(mode, len(boxes), isGit)
-	p.TreeMode = mode
-	if existingTreeRoot != "" {
-		p.TreeRoot = existingTreeRoot
-	} else if mode == tree.ModeShared {
-		p.TreeRoot = c.Workspace
-	} else {
-		p.TreeRoot = c.Store.TreeDir(c.Key, orPlaceholder(instance))
-	}
-	if mode == tree.ModeShared {
-		var others []string
-		for _, b := range boxes {
-			if b.TreeMode == tree.ModeShared && b.Instance != instance {
-				others = append(others, b.Instance)
-			}
-		}
-		if len(others) > 0 {
-			p.Warnings = append(p.Warnings, fmt.Sprintf(
-				"this box shares its working tree with box(es) %s; two agents editing one tree will overwrite each other's work unless supervised",
-				strings.Join(others, ", ")))
-		}
-	}
-
-	// Instance naming if not yet decided.
-	if p.Instance == "" {
-		taken := map[string]bool{}
-		for _, b := range boxes {
-			taken[b.Instance] = true
-		}
-		switch {
-		case c.Opts.Name != "" && !identity.IsBareInteger(c.Opts.Name):
-			p.Instance = c.Opts.Name
-		case mode == tree.ModeWorktree && isGit && tree.CurrentBranch(c.Workspace) != "":
-			cand := identity.SanitizeSlug(tree.CurrentBranch(c.Workspace))
-			if identity.ValidInstanceName(cand) && !taken[cand] && !identity.IsBareInteger(cand) {
-				p.Instance = cand
-			}
-		}
-		if p.Instance == "" {
-			p.Instance = identity.GenerateName(taken, nil)
-		}
-		if p.TreeRoot == c.Store.TreeDir(c.Key, "__pending__") {
-			p.TreeRoot = c.Store.TreeDir(c.Key, p.Instance)
-		}
-	}
-	p.BoxID = identity.BoxID(c.Key, p.Instance)
-	p.ResourceName = ResourceNameFor(c.Slug, c.Key, p.Instance)
+	// The box mounts the workspace itself. A second box on the same project
+	// is a second workspace root (`git worktree add`), which agentbox sees as
+	// a different project entirely.
+	p.TreeRoot = c.Workspace
+	p.Key = c.Key
+	p.ResourceName = ResourceNameFor(c.Slug, c.Key)
 
 	// Mask mode and mask set.
 	maskMode, maskWarn, err := resolveMaskMode(cfg.Security.MaskMode, av.Tier)
@@ -195,69 +178,53 @@ func (c *Ctx) buildPlan(instance, treeMode, existingTreeRoot string, lenient boo
 	if maskWarn != "" {
 		p.Warnings = append(p.Warnings, maskWarn)
 	}
-	if c.Opts.NoMask {
-		p.Masks = &mask.Set{TreeRoot: p.TreeRoot, Mode: maskMode}
-		p.Warnings = append(p.Warnings, "--no-mask: the mask set is empty by explicit request")
-	} else {
-		userGlobal := filepath.Join(config.UserConfigDir(), "agentignore")
-		// One read serves every layer: the matcher compiled here and the
-		// pattern contents frozen into the share daemon spec under filter
-		// mode come from the same bytes, so they cannot diverge.
-		blobs, err := mask.ReadSources(userGlobal, p.TreeRoot, cfg.Masking.IgnoreFiles)
-		if err != nil {
-			return nil, Configf("%v", err)
-		}
-		matcher, sources, err := mask.MatcherFromSources(blobs)
-		if err != nil {
-			return nil, Configf("%v", err)
-		}
-		p.MaskSources = blobs
-		maskTree := p.TreeRoot
-		if _, err := filepath.EvalSymlinks(maskTree); err != nil {
-			// The tree does not exist yet (worktree/copy not materialized):
-			// compute the preview against the workspace; the definitive set
-			// is recomputed at creation against the box's own tree.
-			maskTree = c.Workspace
-		}
-		set, err := mask.Compute(maskTree, matcher, maskMode, sources)
-		if err != nil {
-			return nil, Softwaref("computing mask set: %v", err)
-		}
-		set.TreeRoot = p.TreeRoot
-		p.Masks = set
-		p.Matcher = mask.FilterFn(matcher)
-	}
-
-	// Egress policy.
-	pol, err := netpol.Resolve(cfg.Network.Mode, cfg.Network.Bundles, cfg.Network.Allow, cfg.Network.Deny)
+	userGlobal := filepath.Join(config.UserConfigDir(), "agentignore")
+	// One read serves every layer: the matcher compiled here and the pattern
+	// contents frozen into the share daemon spec under filter mode come from
+	// the same bytes, so they cannot diverge.
+	blobs, err := mask.ReadSources(userGlobal, p.TreeRoot, cfg.Masking.IgnoreFiles)
 	if err != nil {
 		return nil, Configf("%v", err)
 	}
-	pol.Audit = cfg.Network.Audit
+	matcher, sources, err := mask.MatcherFromSources(blobs)
+	if err != nil {
+		return nil, Configf("%v", err)
+	}
+	p.MaskSources = blobs
+	set, err := mask.Compute(p.TreeRoot, matcher, maskMode, sources)
+	if err != nil {
+		return nil, Softwaref("computing mask set: %v", err)
+	}
+	set.TreeRoot = p.TreeRoot
+	p.Masks = set
+
+	// Egress policy.
+	pol, err := netpol.Resolve(cfg.Network.Mode, cfg.Network.Allow, cfg.Network.Deny, cfg.Network.Audit)
+	if err != nil {
+		return nil, Configf("%v", err)
+	}
 	p.Policy = pol
 
-	// Image.
-	p.Image = image.Resolve(cfg)
+	// Image. Build arguments are resolved first because the tag derives from
+	// them as well as from the Dockerfile: the same file built with
+	// AGENTBOX_GUEST_ROOT=allow is a different image.
+	guestRoot := av.Tier == backend.TierVM && cfg.Security.VM.GuestRoot == "allow"
+	p.BuildArgs = BuildArgsFor(cfg, guestRoot)
+	img, err := image.Resolve(cfg, p.BuildArgs)
+	if err != nil {
+		return nil, Configf("%v", err)
+	}
+	p.Image = img
 	p.Warnings = append(p.Warnings, p.Image.Warnings...)
 
-	// Environment: [variables], telemetry silencing, passthrough,
-	// proxy variables in both casings.
+	// Environment: [variables] and passthrough. Nothing is added on the box's
+	// behalf — no telemetry opt-outs, no tool-specific variables. A variable
+	// the box sees is one this project asked for.
 	env := map[string]string{}
 	for k, v := range cfg.Variables {
 		env[k] = v
 	}
-	includedTelemetry := map[string]bool{}
-	for _, b := range cfg.Network.Bundles {
-		includedTelemetry[b] = true
-	}
-	for agentBundle, vars := range netpol.TelemetryDisableVars {
-		if includedTelemetry[agentBundle] && !includedTelemetry[agentBundle+":telemetry"] {
-			for k, v := range vars {
-				env[k] = v
-			}
-		}
-	}
-	for _, k := range append(append([]string{}, cfg.Passthrough...), c.Opts.EnvPassthrough...) {
+	for _, k := range cfg.Passthrough {
 		if v, ok := lookupEnviron(k); ok {
 			env[k] = v
 		}
@@ -267,7 +234,7 @@ func (c *Ctx) buildPlan(instance, treeMode, existingTreeRoot string, lenient boo
 
 	// Backend-neutral box spec.
 	spec := &backend.BoxSpec{
-		BoxID:        p.BoxID,
+		BoxID:        p.Key,
 		ResourceName: p.ResourceName,
 		ImageRef:     p.Image.Ref,
 		TreeRoot:     p.TreeRoot,
@@ -281,37 +248,49 @@ func (c *Ctx) buildPlan(instance, treeMode, existingTreeRoot string, lenient boo
 		Pids:         cfg.Resources.Pids,
 		TmpfsSize:    cfg.Resources.TmpfsSize,
 		Nofile:       cfg.Resources.Nofile,
-		GuestRoot:    av.Tier == backend.TierVM && cfg.Security.VM.GuestRoot == "allow",
+		GuestRoot:    guestRoot,
 
-		StateDir:            c.Store.BoxDir(c.Key, p.Instance),
+		StateDir: c.Store.BoxDir(c.Key),
+
 		ProxyReadTimeout:    cfg.Network.Proxy.ReadTimeout,
 		ProxyRequestTimeout: cfg.Network.Proxy.RequestTimeout,
 	}
-	if av.Tier == backend.TierVM {
+	// The scoped tables are carried only to the tier that reads them, which is
+	// the config's own scoping expressed in the spec.
+	switch av.Tier {
+	case backend.TierVM:
 		spec.NestedDocker = cfg.Security.VM.NestedDocker
 		spec.MemoryBacking = cfg.Security.VM.MemoryBacking
+	case backend.TierContainer:
+		spec.ReadOnlyRoot = cfg.Security.Container.ReadOnlyRoot
+		spec.NoNewPrivileges = cfg.Security.Container.NoNewPrivileges
+		spec.CapDrop = cfg.Security.Container.CapDrop
+		spec.CapAdd = cfg.Security.Container.CapAdd
+		spec.Userns = cfg.Security.Container.Userns
+		spec.Seccomp = cfg.Security.Container.Seccomp
 	}
 	spec.MaskMode = p.MaskMode
 	spec.MaskSources = p.MaskSources
 	if p.Masks != nil {
 		spec.MaskPlan = p.Masks.Layer0Plan(cfg.Workspace.Mount, cfg.Masking.TmpfsSize, cfg.Masking.FilesReadonly)
 	}
-	if pol.Mode == netpol.ModeProxy && av.Tier == backend.TierContainer {
-		// Sidecar topology: the proxy is resolvable by container DNS name.
-		// Under vm the backend computes ProxyEnv at create time, once the
-		// box's bridge gateway — where the host daemon listens — is known.
-		proxyURL := "http://" + p.ResourceName + "-proxy:3128"
-		spec.ProxyEnv = netpol.ProxyEnv(proxyURL)
+	if pol.Mode == netpol.ModeProxy {
+		// The generated squid.conf lives at a path derived from the box key,
+		// so it is set here rather than when the file happens to be written.
+		// A plan built for `up` or `run` is not the plan that created the box,
+		// and a spec that only knew its own proxy config on the creating plan
+		// would hand the engine an empty --mount source on every later start.
+		spec.SetProxyConfigPath(filepath.Join(c.Store.BoxDir(c.Key), "proxy", "squid.conf"))
+		if av.Tier == backend.TierContainer {
+			// The container tier reaches its sidecar by container DNS name.
+			// The vm tier cannot -- the engine's embedded resolver is
+			// unreachable from a VM guest -- so its backend sets ProxyEnv from
+			// the pinned sidecar IP once the box subnet is allocated.
+			spec.ProxyEnv = netpol.ProxyEnv("http://" + p.ResourceName + "-proxy:3128")
+		}
 	}
 	p.Spec = spec
 	return p, nil
-}
-
-func orPlaceholder(instance string) string {
-	if instance == "" {
-		return "__pending__"
-	}
-	return instance
 }
 
 // MaskDigest hashes what is frozen for drift comparison. Under view mode

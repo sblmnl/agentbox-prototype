@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# agentbox-dev-doctor -- report what this box can and cannot test.
+#
+# The rig's failure modes are all of the same shape: something agentbox needs
+# is missing from the *guest*, and the symptom shows up much later as a box
+# that will not start or a test that quietly skips. This prints the answer up
+# front, with what to do about each gap.
+#
+#   agentbox-dev-doctor              report; exit non-zero if the container
+#                                    tier cannot work here
+#   agentbox-dev-doctor --require-vm also require the nested vm tier
+set -euo pipefail
+
+FAILED=0
+WARNED=0
+REQUIRE_VM=0
+if [ "${1:-}" = "--require-vm" ]; then
+  REQUIRE_VM=1
+fi
+
+head_() { printf '\n%s\n' "$*"; }
+ok()    { printf '  [ ok ] %s\n' "$*"; }
+warn()  { printf '  [warn] %s\n' "$*"; WARNED=$((WARNED + 1)); }
+fail()  { printf '  [FAIL] %s\n' "$*"; FAILED=$((FAILED + 1)); }
+note()  { printf '         %s\n' "$*"; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# The bounding set, not the effective set: this script is expected to run as
+# the box's unprivileged user, whose effective capabilities are empty even in
+# a privileged guest. The bounding set is what says whether root in this box
+# could hold the capability at all.
+has_cap_bnd() { # $1 = capability bit
+  local bnd
+  bnd=$(awk '/^CapBnd:/{print $2}' /proc/self/status)
+  (( 0x$bnd & (1 << $1) ))
+}
+
+head_ "box"
+
+if [ "${AGENTBOX_DEV_RIG:-}" = 1 ] || [ -d /opt/kata ]; then
+  ok "running in a box built on the agentbox dev base image"
+else
+  fail "this is not the dev rig image"
+  note "the repository's agentbox.toml selects it as [image].ref; build the"
+  note "base on the host with \`make dev-image\`, then: agentbox --recreate up"
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+  ok "running as root"
+elif sudo -n true 2>/dev/null; then
+  ok "sudo works (root is reachable)"
+else
+  fail "no route to root in this box"
+  note "the rig needs [security.vm].guest_root = \"allow\" in agentbox.toml;"
+  note "check it has not been trimmed, then: agentbox --recreate --rebuild"
+fi
+
+# CAP_SYS_ADMIN = 21. Without it there is no mount(2), so the Layer 0 mask
+# view, the filter daemon and dockerd's storage all fall over.
+if has_cap_bnd 21; then
+  ok "CAP_SYS_ADMIN is in the bounding set (the box is privileged)"
+else
+  fail "the box is not privileged: no mounts, no nested engine"
+  note "set [security.vm].nested_docker = true and recreate the box"
+fi
+
+if mountpoint -q /sys/fs/cgroup; then
+  if grep -qE ' /sys/fs/cgroup [^ ]+ ro,' /proc/self/mounts; then
+    warn "/sys/fs/cgroup is mounted read-only; agentbox-dev-up remounts it"
+  else
+    ok "cgroup2 hierarchy is mounted read-write"
+  fi
+else
+  warn "no cgroup hierarchy mounted; agentbox-dev-up mounts one"
+fi
+
+head_ "masking"
+
+if [ -e /dev/fuse ]; then
+  ok "/dev/fuse present: mask_mode \"filter\" (the Layer 3 share daemon) is testable"
+elif grep -qw fuse /proc/filesystems; then
+  warn "/dev/fuse is missing but the kernel has fuse; agentbox-dev-up creates the node"
+else
+  warn "this guest kernel has no fuse: only mask_mode \"view\" is testable here"
+fi
+
+if [ -d /workspace ]; then
+  if [ -w /workspace ]; then
+    ok "/workspace is mounted and writable"
+  else
+    warn "/workspace is read-only (workspace.readonly, or a share that failed to mount rw)"
+  fi
+else
+  warn "no /workspace mount in this box"
+fi
+
+head_ "engine (nested container tier)"
+
+if ! have docker; then
+  fail "no docker CLI in this image"
+elif docker version --format '{{.Server.Version}}' >/dev/null 2>&1; then
+  ok "engine reachable: docker $(docker version --format '{{.Server.Version}}')"
+  ok "storage driver: $(docker info --format '{{.Driver}}' 2>/dev/null)"
+else
+  fail "the docker CLI is present but the daemon is not answering"
+  note "the box's entrypoint starts it; something went wrong or is still going."
+  note "wait for it with: agentbox-dev-up --wait"
+  note "start it by hand with: sudo agentbox-dev-up"
+  note "its log is /var/log/agentbox-dev/dockerd.log, and the entrypoint's own"
+  note "output is in \`agentbox logs\` on the host."
+fi
+
+# The engine is supposed to be up without anyone asking, so the interesting
+# question is not just "is it up" but "did the thing that starts it run". An
+# entrypoint that silently stopped running -- because agentbox began setting
+# its own, or the base image was rebuilt without it -- looks identical to a
+# slow start until you check for the marker.
+if [ -e /run/agentbox-dev/ready ]; then
+  ok "the box's entrypoint brought the engine up ($(cat /run/agentbox-dev/ready 2>/dev/null))"
+elif [ -x /usr/local/bin/agentbox-dev-init ]; then
+  warn "agentbox-dev-init is installed but has not finished a start in this box"
+  note "if the engine is answering above, it was started by hand and the"
+  note "entrypoint is not running -- check that the base image still declares"
+  note "ENTRYPOINT and that agentbox still passes \`sleep infinity\` as the"
+  note "container command rather than as an entrypoint override."
+else
+  warn "no agentbox-dev-init in this image: the engine will not start on its own"
+  note "rebuild the base on the host with \`make dev-image\`, then agentbox --recreate"
+fi
+
+if iptables -t nat -L -n >/dev/null 2>&1 || sudo -n iptables -t nat -L -n >/dev/null 2>&1; then
+  ok "iptables can reach the nat table (bridge networking will work)"
+else
+  warn "iptables cannot reach the nat table; nested boxes may come up without networking"
+fi
+
+head_ "hypervisor (nested vm tier)"
+
+kvm_ok=0
+if [ -e /dev/kvm ] && grep -qw kvm /proc/misc; then
+  kvm_ok=1
+  ok "/dev/kvm is backed by a real KVM driver in this guest"
+elif [ -e /dev/kvm ]; then
+  warn "/dev/kvm exists but this guest kernel registers no kvm device"
+  note "the box is created with no host devices passed in, so this node came"
+  note "from the guest itself and is not backed by a driver; opening it will"
+  note "fail. This is not a usable hypervisor."
+else
+  warn "no /dev/kvm in this box"
+fi
+
+if [ "$kvm_ok" -eq 0 ]; then
+  note "The nested vm tier needs KVM *inside* this box, which is a stricter"
+  note "requirement than the host having it: this box is itself a Kata guest,"
+  note "so it needs nested virtualization on the host AND a guest kernel that"
+  note "carries the kvm driver. Kata's stock guest kernel does not."
+  note "The container tier is unaffected; see .agentbox/README.md for the options."
+  if [ "$REQUIRE_VM" -eq 1 ]; then
+    fail "--require-vm: no usable KVM"
+  fi
+fi
+
+if have docker && docker info --format '{{range $k, $v := .Runtimes}}{{$k}} {{end}}' 2>/dev/null | grep -qw kata; then
+  ok "the engine has a \"kata\" runtime registered (agentbox's vm tier looks for exactly this)"
+elif have docker && docker version >/dev/null 2>&1; then
+  fail "no \"kata\" runtime registered with the engine"
+  note "agentbox-dev-up writes it into /etc/docker/daemon.json; rerun it"
+else
+  note "runtime registration unknown: the engine is not answering"
+fi
+
+# runtime-rs is the only runtime from kata 4.0 on: the shim moved out of
+# /opt/kata/bin and the kata-runtime binary that used to answer --version is
+# gone entirely, so the version comes from the tarball's own VERSION file.
+if [ -x /opt/kata/runtime-rs/bin/containerd-shim-kata-v2 ]; then
+  ok "kata shim installed: $(cat /opt/kata/VERSION 2>/dev/null || echo 'version unknown')"
+else
+  fail "no kata shim in this image"
+  note "the image build asserts this path; a base built before the 4.x layout"
+  note "fix will fail here -- rebuild it with: make dev-image"
+fi
+
+if [ -e /etc/kata-containers/AGENTBOX-ANNOTATIONS-UNAVAILABLE ]; then
+  warn "$(cat /etc/kata-containers/AGENTBOX-ANNOTATIONS-UNAVAILABLE)"
+fi
+
+head_ "repository tooling"
+
+for tool in go git make mandoc jq claude; do
+  if have "$tool"; then
+    ok "$tool"
+  else
+    warn "$tool is missing"
+    note "it comes from agentbox.dockerfile, which is this project's image:"
+    note "\`make dev-image\` on the host, then: agentbox --recreate --rebuild"
+  fi
+done
+
+if [ -n "${AGENTBOX_BIN:-}" ] && [ -x "${AGENTBOX_BIN:-}" ]; then
+  ok "AGENTBOX_BIN=$AGENTBOX_BIN"
+elif have agentbox; then
+  ok "agentbox on PATH: $(command -v agentbox)"
+else
+  warn "no agentbox binary yet: build one with \`go build ./cmd/agentbox\`"
+fi
+
+head_ "summary"
+printf '  %d failed, %d warnings\n\n' "$FAILED" "$WARNED"
+[ "$FAILED" -eq 0 ]

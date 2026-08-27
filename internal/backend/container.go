@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+
+	"github.com/sblmnl/agentbox/internal/netpol"
 )
 
 // ContainerBackend drives Docker or rootless Podman. Runner is
@@ -31,10 +33,6 @@ func (c *ContainerBackend) BuildImage(dir, tag string, buildArgs map[string]stri
 	return engineBuild(c.Runner, dir, tag, buildArgs, noCache)
 }
 
-func (c *ContainerBackend) PullImage(ref string) error {
-	return c.run("pull", ref)
-}
-
 // PrepareRootfs is a no-op for containers: the runtime consumes the OCI
 // image directly.
 func (c *ContainerBackend) PrepareRootfs(*BoxSpec) error { return nil }
@@ -43,14 +41,26 @@ func (c *ContainerBackend) PrepareRootfs(*BoxSpec) error { return nil }
 // expressed on the container spec in Create.
 func (c *ContainerBackend) SetupShare(*BoxSpec) error { return nil }
 
-// CreateNetwork creates the internal (no-gateway) box network and the
-// egress network the proxy sidecar straddles: the guest has no route
-// to any external address, so a tool ignoring HTTPS_PROXY fails closed.
+// CreateNetwork creates the box network and, in proxy mode, the egress
+// network the proxy sidecar straddles.
+//
+// In proxy and off mode the box network is --internal: the guest has no route
+// to any external address, so a tool that ignores HTTPS_PROXY fails closed
+// rather than reaching the internet directly. Open mode is the one case where
+// the box is meant to have an ordinary route, and it says so on every
+// invocation.
 func (c *ContainerBackend) CreateNetwork(spec *BoxSpec) error {
-	if err := c.run("network", "create", "--internal", spec.ResourceName+"-int"); err != nil {
+	args := []string{"network", "create"}
+	if spec.Policy == nil || spec.Policy.Mode != netpol.ModeOpen {
+		args = append(args, "--internal")
+	}
+	isolated, err := createIsolatedBridge(c.run, args, spec.ResourceName+"-int",
+		spec.Policy == nil || spec.Policy.Mode != netpol.ModeOpen)
+	if err != nil {
 		return err
 	}
-	if spec.Policy != nil && spec.Policy.Mode == "proxy" {
+	spec.HostGatewayOnBridge = !isolated
+	if spec.Policy != nil && spec.Policy.Mode == netpol.ModeProxy {
 		return c.run("network", "create", spec.ResourceName+"-egress")
 	}
 	return nil
@@ -76,9 +86,6 @@ func (c *ContainerBackend) Create(spec *BoxSpec) error {
 		"--name", spec.ResourceName,
 		"--hostname", "agentbox",
 		"--network", spec.ResourceName + "-int",
-		"--read-only",
-		"--security-opt", "no-new-privileges",
-		"--cap-drop", "ALL",
 		"--pids-limit", strconv.Itoa(spec.Pids),
 		"--memory", spec.Memory,
 		"--cpus", strconv.FormatFloat(spec.CPUs, 'f', -1, 64),
@@ -90,6 +97,12 @@ func (c *ContainerBackend) Create(spec *BoxSpec) error {
 		"--mount", "type=volume,src=" + spec.ResourceName + "-home,dst=/home/agent",
 		"--workdir", spec.Workdir,
 	}
+
+	hardening, err := c.hardeningArgs(spec)
+	if err != nil {
+		return err
+	}
+	args = append(args, hardening...)
 
 	wsMode := ""
 	if spec.ReadOnly {
@@ -124,15 +137,86 @@ func (c *ContainerBackend) Create(spec *BoxSpec) error {
 		return err
 	}
 
-	if spec.Policy != nil && spec.Policy.Mode == "proxy" {
-		if err := c.createProxySidecar(spec); err != nil {
+	if spec.Policy != nil && spec.Policy.Mode == netpol.ModeProxy {
+		if err := createProxySidecar(c.Runner, c.RuntimeBin, spec); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *ContainerBackend) createProxySidecar(spec *BoxSpec) error {
+// hardeningArgs renders [security.container] onto the engine command line.
+//
+// Every one of these keys is required, so there is nothing to substitute here:
+// the spec carries what the project wrote, and this turns it into flags. What
+// it must not do is quietly disagree with the config -- a box created with
+// --read-only while [security.container].read_only_root said false is a box
+// whose config is not the story, and the reverse is worse.
+func (c *ContainerBackend) hardeningArgs(spec *BoxSpec) ([]string, error) {
+	var args []string
+	if spec.ReadOnlyRoot {
+		args = append(args, "--read-only")
+	}
+	if spec.NoNewPrivileges {
+		args = append(args, "--security-opt", "no-new-privileges")
+	}
+	for _, capability := range spec.CapDrop {
+		args = append(args, "--cap-drop", capability)
+	}
+	// After the drops, so ["ALL"] + ["NET_ADMIN"] means what it reads as.
+	for _, capability := range spec.CapAdd {
+		args = append(args, "--cap-add", capability)
+	}
+
+	switch spec.Userns {
+	case "", "off":
+		// "off": the engine's own default, untouched.
+	case "auto":
+		// The engine's best mapping for the invoking user. Rootless Podman
+		// remaps uids, so a box that does not ask for keep-id sees the
+		// workspace owned by an unrelated uid and cannot write to it --
+		// which is the failure VerifyWorkspaceWritable reports. Docker
+		// does not remap unless the daemon is configured to, and has no
+		// equivalent flag, so there is nothing to add there.
+		if c.RuntimeBin == "podman" {
+			args = append(args, "--userns", "keep-id")
+		}
+	case "keep-id":
+		if c.RuntimeBin != "podman" {
+			return nil, fmt.Errorf("security.container.userns = \"keep-id\" is a Podman feature and %s has no equivalent; use \"auto\" (which picks keep-id under Podman and nothing here) or \"off\"", c.RuntimeBin)
+		}
+		args = append(args, "--userns", "keep-id")
+	case "host":
+		args = append(args, "--userns", "host")
+	default:
+		return nil, fmt.Errorf("security.container.userns %q is not a value this backend knows", spec.Userns)
+	}
+
+	switch spec.Seccomp {
+	case "", "default":
+		// The engine's default profile, which is the one agentbox wants and
+		// has no better version of.
+	case "unconfined":
+		// A universal refusal; the config layer rejects it first. This is
+		// defense in depth, so that no path into Create can construct a box
+		// with unfiltered syscalls.
+		return nil, fmt.Errorf("security.container.seccomp = \"unconfined\" is refused under both tiers: unfiltered syscalls make the rest of the container boundary decorative")
+	default:
+		// A profile the project ships. Checked here rather than left to the
+		// engine: "no such file" attached to a create is not obviously about
+		// a config key.
+		if _, err := os.Stat(spec.Seccomp); err != nil {
+			return nil, fmt.Errorf("security.container.seccomp %q: %v (use \"default\", \"unconfined\", or a path to a seccomp profile)", spec.Seccomp, err)
+		}
+		args = append(args, "--security-opt", "seccomp="+spec.Seccomp)
+	}
+	return args, nil
+}
+
+// createProxySidecar builds a box's squid sidecar. Both tiers share it: the
+// policy engine, its configuration and its hardening must not be able to
+// differ between them, or an allowlist would mean two things.
+func createProxySidecar(runner func(...string) *exec.Cmd, engineBin string, spec *BoxSpec) error {
 	proxyName := spec.ResourceName + "-proxy"
 	// non-root, unprivileged port, all capabilities dropped,
 	// read-only root. One sidecar per box keeps per-box process isolation
@@ -145,18 +229,31 @@ func (c *ContainerBackend) createProxySidecar(spec *BoxSpec) error {
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
 		"--user", "31337:31337",
-		"--tmpfs", "/var/log/squid:size=64m",
-		"--tmpfs", "/var/spool/squid:size=16m",
-		"--tmpfs", "/run:size=4m",
+		// mode=1777 is load-bearing, not decoration. Docker only defaults a
+		// tmpfs to 1777 when the mountpoint does not already exist in the
+		// image; all three of these do exist in ubuntu/squid, so the mount
+		// inherits the image directory's 0755 root:root and the sidecar --
+		// which runs as 31337 with no capabilities -- cannot write its pid
+		// file or its access log. Squid then exits FATAL before binding, and
+		// every request from the box fails in a way that reads like a network
+		// bug rather than a dead proxy.
+		"--tmpfs", "/var/log/squid:size=64m,mode=1777",
+		"--tmpfs", "/var/spool/squid:size=16m,mode=1777",
+		"--tmpfs", "/run:size=4m,mode=1777",
 		"--mount", "type=bind,src=" + spec.ProxyConfigPath() + ",dst=/etc/squid/squid.conf,readonly",
-		"ubuntu/squid:latest",
 	}
-	if err := c.run(args...); err != nil {
+	if spec.ProxyAddr != "" {
+		// The vm tier pins the address because its guest cannot resolve
+		// container names; see VMBackend.CreateNetwork.
+		args = append(args, "--ip", spec.ProxyAddr)
+	}
+	args = append(args, "ubuntu/squid:latest")
+	if err := engineRun(engineBin, runner, args...); err != nil {
 		return err
 	}
 	// The sidecar also joins the egress network; the box container does
 	// not, so the internal bridge is its only path.
-	return c.run("network", "connect", spec.ResourceName+"-egress", proxyName)
+	return engineRun(engineBin, runner, "network", "connect", spec.ResourceName+"-egress", proxyName)
 }
 
 // ProxyConfigPath is where the generated squid.conf for this box lives.
@@ -167,10 +264,13 @@ func (s *BoxSpec) ProxyConfigPath() string { return s.proxyConfigPath }
 func (s *BoxSpec) SetProxyConfigPath(p string) { s.proxyConfigPath = p }
 
 func (c *ContainerBackend) Start(spec *BoxSpec) error {
-	if spec.Policy != nil && spec.Policy.Mode == "proxy" {
+	if spec.Policy != nil && spec.Policy.Mode == netpol.ModeProxy {
 		// The guest is not ready before its proxy is: a running
 		// guest behind a dead proxy fails every network call in a way that
 		// reads like a bug in the user's code.
+		if err := ensureSidecarExists(c.Runner, c.RuntimeBin, spec); err != nil {
+			return err
+		}
 		if err := c.run("start", spec.ResourceName+"-proxy"); err != nil {
 			return err
 		}
@@ -178,9 +278,18 @@ func (c *ContainerBackend) Start(spec *BoxSpec) error {
 	return c.run("start", spec.ResourceName)
 }
 
-func (c *ContainerBackend) Stop(name string) error {
-	_ = c.run("stop", "--time", "10", name+"-proxy")
-	return c.run("stop", "--time", "10", name)
+// ensureSidecarExists recreates a missing proxy sidecar before start.
+//
+// A create interrupted between the guest and its sidecar leaves the guest
+// present and the sidecar absent. Every later `up` then finds the guest, skips
+// creation entirely, and fails starting a sidecar that was never made -- a
+// box wedged permanently by one Ctrl-C. Recreating the missing half is what
+// makes creation recoverable rather than a one-shot.
+func ensureSidecarExists(runner func(...string) *exec.Cmd, engineBin string, spec *BoxSpec) error {
+	if _, err := engineInspect(runner, engineBin, spec.ResourceName+"-proxy"); err == nil {
+		return nil
+	}
+	return createProxySidecar(runner, engineBin, spec)
 }
 
 func (c *ContainerBackend) Remove(name string, keepState bool) error {
@@ -222,6 +331,24 @@ func (c *ContainerBackend) Logs(name string, proxy bool, follow bool) error {
 	return cmd.Run()
 }
 
+func (c *ContainerBackend) ProxyLogCmd(name string, follow bool) *exec.Cmd {
+	return proxyLogCmd(c.Runner, name, follow)
+}
+
+func (c *ContainerBackend) RemoveImage(ref string) error {
+	return c.run("image", "rm", ref)
+}
+
+// proxyLogCmd is shared by both tiers: the sidecar is an ordinary container
+// under each, so its log is read the same way.
+func proxyLogCmd(runner func(...string) *exec.Cmd, name string, follow bool) *exec.Cmd {
+	args := []string{"logs"}
+	if follow {
+		args = append(args, "-f")
+	}
+	return runner(append(args, name+"-proxy")...)
+}
+
 // VerifyWorkspaceWritable checks the workspace mount from inside a started
 // box: rootless Podman remaps uids, so host-uid matching does not
 // transfer, and getting it wrong produces permission errors that look like
@@ -232,7 +359,7 @@ func (c *ContainerBackend) VerifyWorkspaceWritable(name, mount string) error {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("the workspace mount %s is not writable from inside the box; under rootless Podman this usually means the uid mapping is wrong (the backend should be using --userns=keep-id)", mount)
+		return fmt.Errorf("the workspace mount %s is not writable from inside the box; under rootless Podman this usually means the uid mapping is wrong -- set [security.container].userns to \"auto\" (which maps the invoking user) or \"keep-id\"", mount)
 	}
 	return nil
 }

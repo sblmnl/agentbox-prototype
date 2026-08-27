@@ -1,22 +1,108 @@
 # agentbox project configuration — see agentbox.toml(5)
+#
+# This repository's box IS the development rig: agentbox is the one project
+# agentbox cannot test from inside an ordinary box, because half of it only
+# runs when there is a container engine, a Kata runtime, a mount namespace you
+# may write to and a /dev/fuse to serve. So the default box carries them, and
+# plain `agentbox up` is enough — see .agentbox/README.md.
+#
+# Every key agentbox requires is set here, because agentbox assumes nothing:
+# what this file says is what the box gets. Two of the values are deliberately
+# weaker than what a normal project would choose, and agentbox names each one
+# on every invocation. That is working as intended, not noise to suppress:
+# .agentbox/README.md has a section on what each one buys. Anyone who clones
+# this repository gets this box, so the warnings are also how they find out.
 version = 1
 
-[agents]
-install = ["claude-code"]   # bake the `claude` binary into the image
-channel = "stable"
+[image]
+# Built by `make dev-image` from agentbox.dockerfile at the repository root:
+# the container engine, the Kata runtime and the guest artifacts that let this
+# box create nested boxes, plus the Go toolchain and the agent — agentbox
+# installs neither, so this project's image is where they come from, exactly as
+# for any other project.
+#
+# ref, not dockerfile: an [image].dockerfile is built with itself as the whole
+# context, and that file has to COPY .agentbox/rootfs/ in. agentbox uses this
+# tag verbatim and never builds or deletes it.
+#
+# Nothing publishes the tag; `make dev-image` is what makes it exist, and it is
+# also the only rebuild -- `--rebuild` is for a project whose image agentbox
+# builds, and refuses on a pinned ref. A box built before an edit to
+# agentbox.dockerfile or .agentbox/ needs `make dev-image && agentbox --recreate`
+# from the host to pick it up.
+ref = "agentbox-devbase:1"
 
-[toolchains]
-go = "1.26.5"               # must match the `go` directive in go.mod (GOTOOLCHAIN=local)
+[box]
+default_command = ["bash", "-l"]
+
+[workspace]
+mount    = "/workspace"
+readonly = false
 
 [network]
-mode    = "proxy"
-bundles = [
-    "agent:claude-code",    # the agent's own egress
-    "github",               # gh CLI / PRs / git over https
-    "go",                   # proxy.golang.org + sum.golang.org for module fetch
-]
-allow   = []
+# WEAKENED: "open", not "proxy" — and this one is not about privilege.
+#
+# A nested box in proxy mode runs its own squid, and squid has to resolve the
+# hosts it is asked for. Under an outer *proxy*-mode box there is no resolver
+# and no route off the bridge for one to use, so every nested box in proxy mode
+# would fail to reach anything and agentbox's central feature would be the one
+# thing this box could not test. Open mode gives the box a real resolver and a
+# routable path, which the nested squid then enforces its allowlist over.
+mode = "open"
+
+# Inert under "open" — the allowlist does not apply — and empty on purpose:
+# agentbox ships no curated domain sets, so what a box may reach is whatever
+# the project wrote here and nothing else.
+allow = []
+deny  = []
+audit = true
+
+[network.proxy]
+read_timeout    = "1h"
+request_timeout = "5m"
+
+[resources]
+# A nested engine, its image store and a nested guest all come out of this
+# box's budget. 8g is what the container-tier tests fit comfortably in, and it
+# leaves the host something to work with. Raise it if a nested vm-tier guest —
+# which pays for its own memory on top of the engine's — comes up short, or if
+# agentbox-dev-up falls back to a tmpfs image store, which is also this budget.
+memory     = "8g"
+cpus       = 6
+pids       = 4096
+tmpfs_size = "4g"
+nofile     = 65536
 
 [security]
 min_isolation = "vm"
-mask_mode = "filter"
+mask_mode     = "auto"
+
+[security.container]
+# Unused here — this project's floor is the vm tier — but stated, because
+# agentbox validates both scoped tables on every machine and a config that is
+# only complete on the host that wrote it is not complete.
+read_only_root    = true
+no_new_privileges = true
+cap_drop          = ["ALL"]
+userns            = "auto"
+seccomp           = "default"
+
+[security.vm]
+# WEAKENED: the engine inside the box, which is what the whole rig exists for.
+# The box is created with every capability and an open device cgroup -- but
+# with no host device nodes passed in, which is why it is not --privileged;
+# see .agentbox/README.md. Under this tier the loosening is guest-local,
+# confined by the KVM barrier. That is why the setting exists here and nowhere
+# else.
+nested_docker = true
+
+# The rig's scripts start the nested engine through sudo, which the image
+# installs only when AGENTBOX_GUEST_ROOT is "allow" — `make dev-image` passes
+# it, and this key is what makes agentbox honor it at run time.
+guest_root     = "allow"
+memory_backing = "balloon"
+
+[masking]
+ignore_files   = [".agentignore"]
+tmpfs_size     = "1m"
+files_readonly = true

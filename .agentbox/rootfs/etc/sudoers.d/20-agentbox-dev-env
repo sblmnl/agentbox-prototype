@@ -1,0 +1,16 @@
+# agentbox dev rig -- sudo environment carry-over.
+#
+# sudo's env_reset drops the environment by default, which is right for sudo
+# and wrong for this box: agentbox bakes the proxy variables into the box, so
+# `sudo agentbox ...` would run with no egress and no explanation for it. The
+# nested engine's own pulls go through the same variables.
+#
+# Installed by agentbox.dockerfile at mode 0440 -- sudo refuses to read a drop-in
+# that is group- or world-writable, and ignores one whose name contains a dot
+# or ends in ~.
+Defaults env_keep += "http_proxy https_proxy ftp_proxy no_proxy"
+Defaults env_keep += "HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY"
+
+# DOCKER_HOST points at the nested engine; the other two are how the dev
+# scripts find the box user and the binary under test when re-exec'd as root.
+Defaults env_keep += "DOCKER_HOST AGENTBOX_DEV_USER AGENTBOX_BIN"

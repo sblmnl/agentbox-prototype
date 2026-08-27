@@ -18,8 +18,8 @@ isolation tiers are **not** equivalent.
 
 The accurate claim is narrower: the blast radius of an agent mistake is
 reduced to one workspace tree and one egress allowlist, both inspectable
-beforehand (`agentbox mounts`, `masks`, `config --origin`, `--dry-run`) and
-logged after (`logs --denied`). That is what makes skipping interactive
+beforehand (`agentbox status`, and the config file itself) and logged
+after (`agentbox logs --denied`). That is what makes skipping interactive
 approval a defensible engineering decision rather than a reckless one. It is
 not the same claim as safety, and the two tiers do not reduce that radius
 equally.
@@ -51,10 +51,10 @@ in.
 | Mid-session file masked | No (`view`) | Yes (`filter`) |
 | Nested container engine | Forbidden — equals host root | Permitted, guest-local |
 | Capability restriction | `cap_drop: ALL` | Not applicable |
-| Setuid removal | Yes | Yes (image property) |
+| Setuid removal | In the generated baseline; the image is the project's | Same, `sudo` excepted under `guest_root = "allow"` |
 | Read-only root | Yes | Guest-local, weaker meaning |
 | Resource limits | Host cgroup, agent cannot raise | Guest-visible; a guest-root agent may raise in-guest limits |
-| Egress control | Host-side sidecar proxy | Host-side proxy daemon over vsock |
+| Egress control | Sidecar proxy, reached by name | Sidecar proxy, reached by pinned IP |
 | Inter-box reachability | Denied by network topology | Denied by network topology |
 | Cross-box state access | Denied — separate volumes and mask views | Denied — separate disks and mask views |
 | Startup cost | ~100 ms | seconds |
@@ -63,13 +63,13 @@ in.
 
 > **Implementation status:** this release implements both tiers. The `vm`
 > tier runs on an OCI-consuming VM runtime — Kata Containers, via docker;
-> libkrun is [not usable](install.md#libkrun-is-not-usable) because nothing
+> Podman is not offered for this tier because nothing
 > can enter a box it created — and requires `/dev/kvm`; where the runtime or KVM is
 > missing, `min_isolation = "vm"` exits 69 naming what would fix it. The
 > Layer 3 filtered share (`mask_mode = "filter"`) ships in this release:
 > under `vm`, `auto` resolves to `filter` where the seam is deliverable
 > (`/dev/fuse` present, plus either agentbox running as root or the setuid
-> `fusermount3` helper with `user_allow_other` enabled — `agentbox doctor`
+> `fusermount3` helper with `user_allow_other` enabled — `agentbox status`
 > reports which way `auto` resolves on this host) and falls back to `view`
 > with a warning otherwise; an explicit `"filter"` that cannot be
 > delivered is an error, never a downgrade. The host-side mask view
@@ -85,13 +85,18 @@ a host PID namespace, a mounted host container-runtime socket, or
 host runtime socket in particular is equivalent to handing the agent root on
 the host.
 
+Three of the four have no key at all — there is nothing in `agentbox.toml`
+that asks for them. The fourth does: `[security.container].seccomp` exists so
+a project can supply a *stricter* profile of its own, and `"unconfined"` there
+is a configuration error (exit 78) naming the key, rejected again by the
+backend so that no path into box creation can reach the engine with it.
+
 Boxes cannot reach one another, over the network or through shared state.
 Each box gets its own network, its own persistent home, and its own mask
-view: a project holding four boxes is four independent blast radii, not one
-shared one. The single deliberate exception is `tree_mode = "shared"`, where
-boxes see one working tree by explicit configuration — warned at creation,
-because it is the one place the boundary between boxes is intentionally
-porous.
+view: four boxes are four independent blast radii, not one shared one.
+Because a box is identified by its workspace root, two boxes are necessarily
+two directories — so they do not share a working tree either, and there is
+no configuration that makes them.
 
 ## Masking, and its limits
 
@@ -141,10 +146,8 @@ Its documented limitations:
    `[masking].tmpfs_size`. Under `filter` mode this does not apply; there
    is no tmpfs, and a masked directory simply does not exist in the guest.
 3. **`.git/` should not be masked.** It costs diff, commit, and history for
-   almost no gain. `doctor` warns when a config does this.
-4. **Anything in `[[workspace.mounts]]` bypasses masking** unless
-   separately matched.
-5. **Masking is not a secrets manager.** For credentials that need not sit
+   almost no gain. It is deliberately absent from the scaffolded patterns.
+4. **Masking is not a secrets manager.** For credentials that need not sit
    in the tree at all, prefer `[variables.passthrough]` or keeping the
    secret host-side. Masking exists for the files an application genuinely
    needs on disk to run — a dev TLS key, a seeded database — where deleting
@@ -161,76 +164,162 @@ target, leaving certificate validation end-to-end. Every request, including
 denials, is logged (`agentbox logs --denied`). `deny` entries are evaluated
 first and win.
 
-Known limitation: an HTTP CONNECT proxy cannot carry SSH. Git operations
-must use HTTPS remotes in `proxy` mode; `doctor` detects SSH remotes rather
-than leaving you to discover this mid-session.
+The allowlist is the project's, written in `[network].allow`. agentbox ships
+no curated bundles: it cannot know what a third-party tool talks to, a list it
+maintained would grant egress nobody wrote down, and the entries that aged
+worst were wildcards — one release shipped `.blob.core.windows.net`, which is
+every Azure storage account in existence, inside a bundle named `nuget`.
+
+An allowed domain is allowed for HTTP and for `CONNECT` to port 443, and for
+nothing else — the generated configuration carries an explicit `http_access
+deny CONNECT !SSL_ports`. This is written out because agentbox replaces
+squid's shipped `squid.conf` in its entirety, so squid's own default of the
+same shape is not in force unless it appears in the generated file. Without
+it, allowing `github.com` for HTTPS would also permit `CONNECT github.com:22`.
+
+Known limitation: an HTTP CONNECT proxy cannot carry SSH, and agentbox does
+not allow the port that would. Git operations must use HTTPS remotes in
+`proxy` mode.
+
+### What the allowlist does not do
+
+These are properties of CONNECT-based filtering, not bugs, and they bound what
+the feature is worth. Each was verified against a running box, not reasoned
+about.
+
+**It constrains who, never what.** An allowlist is a blast-radius control, not
+a data-exfiltration control. If `github.com` is allowed, an agent can push your
+tree to a repository it controls, and every byte of that is a permitted
+request. Nothing about the mode changes that: assume anything reachable is a
+place data can go.
+
+**A tunnel to an allowed domain can carry a different name.** squid resolves
+the CONNECT target and then hands over an opaque TLS tunnel; it does not
+inspect SNI, because doing so would mean terminating TLS and breaking
+end-to-end certificate validation. So any hostname served by the same front as
+an allowed domain is reachable: `CONNECT raw.githubusercontent.com:443` with
+SNI and Host set to `gist.githubusercontent.com` gets an answer from the gist
+vhost. Prefer exact hostnames over leading-dot wildcards, and prefer
+infrastructure you control over shared CDNs, but understand that the boundary
+is coarser than the list looks.
+
+**The host is not on the far side of the proxy.** An `--internal` bridge
+removes the route off the bridge, but on engines older than Docker 28 the
+bridge still carries the host's own address on the same segment — so anything
+the host has bound to `0.0.0.0` (a dev server, a local model runner, a
+resolver, an engine socket) answers from inside a proxy-mode box, without
+passing the proxy and without appearing in its log. agentbox now creates the
+bridge with `gateway_mode_ipv4=isolated`, which leaves the host no address on
+it at all; where the engine does not support that, the box is created anyway
+and **warns on every invocation** that the host is reachable. Recreating the
+box on a newer engine closes it.
+
+**Blocked is not blind.** What the box cannot do in `proxy` mode, verified:
+reach an address directly (no route exists — `ENETUNREACH`, not a filtered
+packet), resolve an external name (the embedded resolver cannot reach upstream
+from an internal bridge), reach a raw IP or a non-allowed domain through the
+proxy, spoof the Host header past `dstdomain` matching, or use the sidecar as
+an IP router even with `CAP_NET_ADMIN` inside the guest (nothing NATs the
+guest's source address, so replies never return).
 
 ### How the guest reaches the proxy
 
-The two tiers place the proxy differently. Under `container` it is a sidecar
-container straddling the box's internal network and an egress network. Under
-`vm` it is a **host daemon reached over vsock**: a small forwarder inside the
-box listens on loopback (that is what `HTTPS_PROXY` points at) and carries
-the bytes to the daemon over the hypervisor's vsock channel. The box's own
-network stays `--internal` and carries no egress at all.
+Both tiers use the same topology, which is what lets one allowlist mean one
+thing: a per-box `--internal` bridge with no route off it, and a squid
+sidecar straddling that bridge and a second, routable network. The policy
+engine, its generated configuration and its hardening are shared code.
 
-vsock rather than the bridge, for a reason worth stating plainly: a VM
-guest's path to a host process is ordinary IP traffic arriving at the host,
-so it is subject to the host's `INPUT` policy and to any VPN kill-switch
-filtering by source address. A default-deny `INPUT` chain, or a kill-switch
-that treats only RFC 1918 as "local network", silently drops it — the box
-comes up healthy and every network call inside it hangs. vsock carries no IP
-address, crosses no bridge, and is not visible to netfilter, so egress
-cannot be severed by host firewall or VPN state. The failure mode it
-replaces was indistinguishable from a hung agent; if the path does break,
-agentbox now fails the box at start naming the cause rather than letting it
-hang.
+The `vm` tier differs in exactly one respect, for one reason. A Kata guest
+*can* reach a sibling container over an ordinary bridge — but it *cannot*
+reach the engine's embedded DNS resolver, which the engine publishes at
+`127.0.0.11` inside the network namespace while the guest's loopback is its
+own. Container names therefore do not resolve from inside a VM, so the `vm`
+tier addresses its sidecar by a **pinned IP** instead of by name.
 
-Connections are attributed to a box by a per-box token, minted at create
-time and never reused, so one shared listener cannot blur two boxes'
-policies: a connection whose token matches no running box is closed without
-being served. The audit log records the kernel-supplied peer context id
-(`cid<n>`), which a guest cannot forge, in place of the client IP.
+This has a pleasant consequence. In `proxy` mode the guest needs no resolver
+at all: it sends `CONNECT example.com:443` to an IP, and the proxy does the
+resolving. The box has no DNS channel of its own, and so no DNS-shaped
+exfiltration path. Only `open` mode needs a resolver, and there agentbox
+bind-mounts a generated `/etc/resolv.conf` carrying the host's real upstream
+nameservers. (`--dns` does not achieve this: on a user-defined network the
+engine still writes `127.0.0.11` into the container's `resolv.conf` and
+merely redirects the embedded resolver's upstream, which the guest still
+cannot reach.)
+
+After starting a proxy-mode box, agentbox probes from inside the guest that
+the sidecar is actually reachable. A failed probe **warns** rather than
+failing the box: the policy is enforced at the proxy, so an unreachable
+sidecar is a box with *no* egress, not one with widened egress. What it must
+never do is stay silent — a box whose every network call hangs is the most
+confusing failure this tier has.
 
 ## Guest root
 
-Under the `container` tier, guest root is denied by construction: no
-`sudo`, setuid bits stripped, and `guest_root = "allow"` under
-`[security.container]` is a **parse error**, not a setting. The reasoning: a
+Under the `container` tier, guest root is denied by construction: the backend
+refuses to build a container-tier box that asks for guest root, drops every
+capability, and sets `no_new_privileges`, so a setuid binary in the image
+cannot raise privilege even if one is there. The image's own half of this —
+no `sudo`, setuid bits stripped — is done by the baseline agentbox generates
+and by the Dockerfile `agentbox init` scaffolds, but the image belongs to the
+project: an image you supply with `[image].ref` or your own Dockerfile carries
+whatever you put in it, and agentbox does not audit it. The reasoning: a
 guest process with `CAP_SYS_ADMIN` could unmount a mask and read through it,
 converting every mask from a boundary into a suggestion — silently, with no
 error and no log line. Agents frequently want root to install packages; the
 `vm` tier is where that request can be granted, because mask enforcement
 lives outside the guest.
 
-## Workspace config trust
+## A committed config outranks yours
 
 `agentbox.toml` is committed, so cloning a repository and running `agentbox`
-executes configuration you did not write. Host-side `[hooks]` (commands run
-on **your host**) and `[[workspace.mounts]]` (which can mount `~/.ssh` into
-the guest) are refused until the file has been reviewed and accepted with
-`agentbox trust`. Any edit to the file — or to anything it `extends` —
-invalidates the trust record. Inspection commands (`config`, `mounts`,
-`doctor`, …) still work against an untrusted config; they are how you review
-it.
+applies configuration you did not write, above your own user configuration.
+
+The schema is deliberately shaped so that this cannot be worse than a weaker
+box. There are no hooks — nothing in a workspace config causes agentbox to
+execute anything on your host — and no host-path mounts, so a repository
+cannot ask for `~/.ssh` to appear in the guest. What it *can* do is request
+a lower isolation floor, an open network, or a weaker mask mode.
+
+It is allowed to, and it cannot do so quietly. Any workspace value that
+loosens a ranked security key relative to a lower layer produces a warning
+on **every** invocation, naming the key, both values, and the file
+responsible:
+
+```console
+$ agentbox
+warning: security.min_isolation: /src/myproject/agentbox.toml lowered this
+  from "vm" to "container" (~/.config/agentbox/config.toml set "vm"); the
+  workspace value is in effect
+```
+
+Tightening is silent, because a project asking for a stronger box is a
+project config doing its job. No flag silences the warning, because no flag
+reaches the key. The ranked keys are listed in
+[configuration.md](configuration.md#when-the-workspace-layer-weakens-something).
+
+There is no trust prompt or TOFU gate. Trust would exist to gate host-side
+code execution; with hooks and host mounts absent from the schema there is
+nothing for it to gate, and a prompt that must be answered before the tool
+will run is a prompt people learn to dismiss.
 
 ## No silent divergence
 
 One configuration file drives two non-equivalent boundaries, so divergence
 must be loud:
 
-1. `status` prints the active backend, tier, and mask mode on every
-   invocation.
-2. `doctor` names each unavailable backend and why.
+1. Every invocation that starts a box prints the backend, tier, egress mode
+   and mask mode in force; `status` prints the same on demand.
+2. An exit-69 refusal names each unavailable backend and why.
 3. This property table ships in the documentation (`agentbox-security(7)`
    and here), not buried in code.
 4. Backend-specific keys are scope-checked **statically** — a
    `[security.container]` key at the wrong level fails identically on every
    machine, regardless of which backend is active.
 5. `min_isolation` is honored without downgrade. Neither silent nor warned
-   downgrade occurs; lowering requires `--force-isolation`, which is
-   recorded in the box's metadata, flagged by `status` and `ls`, and warned
-   about on every invocation.
+   downgrade occurs, and there is no flag that lowers it: the floor moves
+   only when the config does.
+6. A workspace config that weakens a ranked security key warns on every
+   invocation, naming the key and both values.
 
 The failure mode defended against is concrete: a developer writes and
 verifies a configuration on a bare-metal workstation, a teammate runs it

@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	"github.com/sblmnl/agentbox/internal/backend"
 	"github.com/sblmnl/agentbox/internal/config"
@@ -18,17 +16,11 @@ import (
 	"github.com/sblmnl/agentbox/internal/workspace"
 )
 
-// Version identifiers (`version`).
-const (
-	ToolVersion = "0.0.1-dev"
-)
-
 // sysexits.h codes used for agentbox's own failures.
 const (
 	ExUsage       = 64
 	ExUnavailable = 69 // no backend satisfies the isolation floor
 	ExSoftware    = 70
-	ExNoPerm      = 77 // workspace config not trusted
 	ExConfig      = 78 // configuration invalid, including backend-scope violations
 )
 
@@ -55,44 +47,16 @@ func Softwaref(format string, a ...any) *ExitError {
 
 // Options mirrors the global flags.
 type Options struct {
-	Directory      string // -C
-	Workspace      string // -w
-	Name           string // -n
-	New            bool
-	All            bool
-	TreeMode       string
-	Profile        string // -p
-	ConfigFile     string // -c
-	NoConfig       bool
-	Backend        string // -b
-	MinIsolation   string
-	ForceIsolation string
-	Env            []string // -e KEY=VAL
-	EnvPassthrough []string // -E KEY
-	NetworkMode    string
-	Offline        bool
-	Rebuild        bool
-	Recreate       bool
-	Root           bool
-	NoMask         bool
-	DryRun         bool
-	JSON           bool
-	Quiet          bool
-	Verbose        bool
-	Timeout        int
-
-	// TrustLenient downgrades the workspace-trust refusal to a
-	// warning. Set by the CLI for inspection commands — reviewing an
-	// untrusted config is exactly what they are for — never from config.
-	TrustLenient bool
+	Workspace string // -w
+	Rebuild   bool
+	Recreate  bool
+	Quiet     bool
+	Verbose   bool
 
 	// Test seams.
 	StateRoot     string
 	Availabilties []backend.Availability // nil = probe the host
 	Stderr        *os.File
-	// BoxLiveness overrides the per-box runtime probe prune's teardown uses
-	// to decide what it may touch (nil = ask the backend).
-	BoxLiveness func(instance string) (running bool, detail string)
 }
 
 // Ctx is everything resolved before a command runs.
@@ -105,103 +69,116 @@ type Ctx struct {
 	Cfg       *config.Result
 	Store     *state.Store
 	Stderr    *os.File
+
+	// warnedPlan makes emitPlanWarnings idempotent. Creating a box builds a
+	// plan inside selectBox and the caller then builds its own, so without
+	// this the first invocation says everything twice.
+	warnedPlan bool
 }
 
-// Resolve builds the context: workspace detection, configuration load, flag
-// overlay.
+// emitPlanWarnings prints a plan's warnings to stderr. Every command that
+// builds a plan calls it: a plan's warnings describe the box you are about to
+// enter, so firing them only on the invocation that created it would hide
+// them from every invocation that follows.
+func (c *Ctx) emitPlanWarnings(p *Plan) {
+	if c.warnedPlan {
+		return
+	}
+	c.warnedPlan = true
+	for _, w := range p.Warnings {
+		fmt.Fprintln(c.Stderr, "warning: "+w)
+	}
+}
+
+// ResolveForInit builds a context with no configuration at all: workspace
+// detection and nothing else. `init` is the command that produces a
+// configuration, so requiring a loadable one would close the loop on the
+// project most in need of it.
+func ResolveForInit(opts *Options) (*Ctx, error) {
+	stderr := opts.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	startDir, real, err := detectWorkspace(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Ctx{
+		Opts:      opts,
+		StartDir:  startDir,
+		Workspace: real,
+		Key:       identity.BoxKey(real),
+		Slug:      identity.SanitizeSlug(filepath.Base(real)),
+		Store:     state.Open(opts.StateRoot),
+		Stderr:    stderr,
+	}, nil
+}
+
+func detectWorkspace(opts *Options) (startDir, root string, err error) {
+	startDir, err = os.Getwd()
+	if err != nil {
+		return "", "", Softwaref("getwd: %v", err)
+	}
+	ws, err := workspace.Detect(startDir, opts.Workspace)
+	if err != nil {
+		return "", "", Usagef("%v", err)
+	}
+	real, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		return "", "", Softwaref("resolving %s: %v", ws, err)
+	}
+	return startDir, real, nil
+}
+
+// Resolve builds the context: workspace detection, configuration load, and
+// the completeness check that makes every value the box runs under something
+// someone wrote.
 func Resolve(opts *Options) (*Ctx, error) {
 	stderr := opts.Stderr
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	startDir := opts.Directory
-	if startDir == "" {
-		var err error
-		startDir, err = os.Getwd()
-		if err != nil {
-			return nil, Softwaref("getwd: %v", err)
-		}
-	}
-	ws, err := workspace.Detect(startDir, opts.Workspace)
+	startDir, real, err := detectWorkspace(opts)
 	if err != nil {
-		return nil, Usagef("%v", err)
-	}
-	real, err := filepath.EvalSymlinks(ws)
-	if err != nil {
-		return nil, Softwaref("resolving %s: %v", ws, err)
+		return nil, err
 	}
 
-	res, err := config.Load(config.LoadOptions{
-		WorkspaceRoot: real,
-		ProfileName:   opts.Profile,
-		ConfigFile:    opts.ConfigFile,
-		NoConfig:      opts.NoConfig,
-		Environ:       os.Environ(),
-	})
+	res, err := config.Load(config.LoadOptions{WorkspaceRoot: real})
 	if err != nil {
 		return nil, asConfigErr(err)
 	}
 
-	// Flag overlay.
-	flags := map[string]any{}
-	netMode := opts.NetworkMode
-	if opts.Offline {
-		netMode = "none"
-	}
-	if netMode != "" {
-		setPath(flags, "network.mode", netMode)
-	}
-	if opts.TreeMode != "" {
-		setPath(flags, "workspace.tree_mode", opts.TreeMode)
-	}
-	if opts.MinIsolation != "" {
-		// MAY raise the floor, MUST NOT lower it.
-		cur := res.Config.Security.MinIsolation
-		if cur == "vm" && opts.MinIsolation == "container" {
-			return nil, Usagef("--min-isolation may raise the isolation floor but not lower it (config declares %q); lowering requires --force-isolation", cur)
-		}
-		setPath(flags, "security.min_isolation", opts.MinIsolation)
-	}
-	if opts.Backend != "" {
-		setPath(flags, "security.backend", opts.Backend)
-	}
-	for _, kv := range opts.Env {
-		i := strings.IndexByte(kv, '=')
-		if i <= 0 {
-			return nil, Usagef("--env expects KEY=VAL, got %q", kv)
-		}
-		setPath(flags, "variables."+kv[:i], kv[i+1:])
-	}
-	if len(flags) > 0 {
-		if err := res.ApplyFlags(flags); err != nil {
-			return nil, asConfigErr(err)
-		}
+	// Before anything reads res.Config: nothing downstream substitutes a
+	// value for a key no layer set.
+	if err := res.RequireComplete(); err != nil {
+		return nil, asConfigErr(err)
 	}
 
+	if opts.Verbose {
+		if len(res.Files) == 0 {
+			fmt.Fprintln(stderr, "config: no configuration file was read for this workspace")
+		}
+		for i, f := range res.Files {
+			fmt.Fprintf(stderr, "config: layer %d: %s\n", i+1, f)
+		}
+	}
 	for _, w := range res.Warnings {
 		fmt.Fprintln(stderr, "warning: "+w)
-	}
-	if opts.NoMask {
-		fmt.Fprintln(stderr, "warning: --no-mask: secret masking is DISABLED for this invocation; every file in the tree is readable from the box")
 	}
 	if res.Config.Network.Mode == "open" {
 		fmt.Fprintln(stderr, "warning: network mode \"open\": the box has ordinary network access; the egress allowlist and audit trail do not apply")
 	}
 
-	ctx := &Ctx{
+	return &Ctx{
 		Opts:      opts,
 		StartDir:  startDir,
 		Workspace: real,
-		Key:       identity.ProjectKey(real),
+		Key:       identity.BoxKey(real),
 		Slug:      identity.SanitizeSlug(filepath.Base(real)),
 		Cfg:       res,
 		Store:     state.Open(opts.StateRoot),
 		Stderr:    stderr,
-	}
-	if err := ctx.checkWorkspaceTrust(); err != nil {
-		return nil, err
-	}
-	return ctx, nil
+	}, nil
 }
 
 func asConfigErr(err error) error {
@@ -209,23 +186,6 @@ func asConfigErr(err error) error {
 		return &ExitError{Code: ExConfig, Msg: se.Error()}
 	}
 	return &ExitError{Code: ExConfig, Msg: err.Error()}
-}
-
-func setPath(tree map[string]any, path string, val any) {
-	parts := strings.Split(path, ".")
-	cur := tree
-	for i, p := range parts {
-		if i == len(parts)-1 {
-			cur[p] = val
-			return
-		}
-		next, ok := cur[p].(map[string]any)
-		if !ok {
-			next = map[string]any{}
-			cur[p] = next
-		}
-		cur = next
-	}
 }
 
 // ConfigDigest hashes the effective merged tree for drift detection.
@@ -241,25 +201,6 @@ func (c *Ctx) Availabilities() []backend.Availability {
 		return c.Opts.Availabilties
 	}
 	return backend.Probe()
-}
-
-// ResolveBoxName maps -n (name or ordinal alias) to an instance name.
-func (c *Ctx) ResolveBoxName() (string, error) {
-	n := c.Opts.Name
-	if n == "" {
-		return "", nil
-	}
-	if ord, err := strconv.Atoi(n); err == nil {
-		inst, err := c.Store.ResolveOrdinal(c.Key, ord)
-		if err != nil {
-			return "", Usagef("%v", err)
-		}
-		return inst, nil
-	}
-	if !identity.ValidInstanceName(n) {
-		return "", Usagef("invalid instance name %q (must match [a-z0-9][a-z0-9_-]{0,31})", n)
-	}
-	return n, nil
 }
 
 // Verbosef prints a diagnostic when -v is set.

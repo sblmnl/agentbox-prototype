@@ -1,6 +1,11 @@
 // Package netpol implements the tier-independent network policy language:
-// modes, bundles, allowlist evaluation, and proxy configuration
-// generation.
+// modes, allowlist evaluation, and proxy configuration generation.
+//
+// There is no bundle registry and no curated domain set. agentbox does not
+// know, and will not guess, which endpoints a third-party tool needs: a
+// shipped list is one someone has to keep current, and it grants egress the
+// project never wrote down. Every domain a box may reach is written in that
+// project's own [network].allow.
 package netpol
 
 import (
@@ -8,138 +13,39 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Modes.
 const (
-	ModeNone  = "none"  // no egress path exists; no proxy
+	ModeOff   = "off"   // no egress path exists; no proxy
 	ModeProxy = "proxy" // no route out; all egress via the policy proxy
 	ModeOpen  = "open"  // ordinary network access; warns every invocation
 )
 
-// Bundles are tool-maintained named sets, versioned with the release.
-// Optional telemetry endpoints live in separate "*:telemetry"
-// bundles so the default is silence rather than blocked-request noise.
-var Bundles = map[string][]string{
-	"agent:claude-code": {
-		"api.anthropic.com",
-		"claude.ai",
-		"platform.claude.com",
-		"statsig.anthropic.com",
-		"console.anthropic.com",
-	},
-	"agent:claude-code:telemetry": {
-		"o1158394.ingest.sentry.io",
-	},
-	"github": {
-		"github.com",
-		"api.github.com",
-		"codeload.github.com",
-		"raw.githubusercontent.com",
-		"objects.githubusercontent.com",
-		"release-assets.githubusercontent.com",
-		"ghcr.io",
-		".pkg.github.com",
-	},
-	"gitlab": {
-		"gitlab.com",
-		"registry.gitlab.com",
-	},
-	"npm": {
-		"registry.npmjs.org",
-	},
-	"pypi": {
-		"pypi.org",
-		"files.pythonhosted.org",
-	},
-	"nuget": {
-		"api.nuget.org",
-		"www.nuget.org",
-		"nuget.org",
-		".blob.core.windows.net",
-	},
-	"crates": {
-		"crates.io",
-		"static.crates.io",
-		"index.crates.io",
-	},
-	"go": {
-		"proxy.golang.org",
-		"sum.golang.org",
-		"index.golang.org",
-	},
-	"rubygems": {
-		"rubygems.org",
-		"index.rubygems.org",
-	},
-	"docker-hub": {
-		"registry-1.docker.io",
-		"auth.docker.io",
-		"production.cloudflare.docker.com",
-		"hub.docker.com",
-	},
-	"ubuntu": {
-		"archive.ubuntu.com",
-		"security.ubuntu.com",
-		"ports.ubuntu.com",
-		"esm.ubuntu.com",
-	},
-	"debian": {
-		"deb.debian.org",
-		"security.debian.org",
-	},
-}
-
-// BundleNames returns the sorted bundle registry, for `bundles --list` and
-// shell completion.
-func BundleNames() []string {
-	names := make([]string, 0, len(Bundles))
-	for n := range Bundles {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return names
-}
-
-// TelemetryDisableVars maps an agent bundle to the environment that mutes
-// its telemetry when the ":telemetry" bundle is not included.
-var TelemetryDisableVars = map[string]map[string]string{
-	"agent:claude-code": {
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-		"DISABLE_TELEMETRY":                        "1",
-		"DISABLE_ERROR_REPORTING":                  "1",
-	},
-}
-
-// Policy is the evaluated egress policy for one box.
+// Policy is the evaluated egress policy for one box. It is serialized into
+// the box's spec.json, so the JSON tags are load-bearing.
 type Policy struct {
-	Mode  string
-	Allow []string // resolved effective allow set (bundles ∪ allow, sorted)
-	Deny  []string // deny entries; evaluated first, always win
-	Audit bool
+	Mode  string   `json:"mode"`
+	Allow []string `json:"allow"` // effective allow set, normalized and sorted
+	Deny  []string `json:"deny"`  // deny entries; evaluated first, always win
+	Audit bool     `json:"audit"`
 }
 
-// Resolve expands bundles and validates entries. Effective set = union of
-// resolved bundles and allow, minus deny. IP literals and CIDR are
-// unsupported in this release and MUST error rather than be silently
-// dropped.
-func Resolve(mode string, bundleNames, allow, deny []string) (*Policy, error) {
-	p := &Policy{Mode: mode, Audit: true}
+// Resolve validates and normalizes the configured entries. IP literals and
+// CIDR are unsupported and MUST error rather than be silently dropped.
+//
+// audit is passed in rather than defaulted: [network].audit is a required key,
+// and a policy that switched the audit trail on because nobody said otherwise
+// would be agentbox deciding what gets recorded.
+func Resolve(mode string, allow, deny []string, audit bool) (*Policy, error) {
+	p := &Policy{Mode: mode, Audit: audit}
 	seen := map[string]bool{}
 	addAllow := func(d string) {
 		d = normalizeDomain(d)
 		if d != "" && !seen[d] {
 			seen[d] = true
 			p.Allow = append(p.Allow, d)
-		}
-	}
-	for _, b := range bundleNames {
-		domains, ok := Bundles[b]
-		if !ok {
-			return nil, fmt.Errorf("unknown bundle %q (see `agentbox bundles --list`)", b)
-		}
-		for _, d := range domains {
-			addAllow(d)
 		}
 	}
 	for _, d := range allow {
@@ -162,10 +68,10 @@ func Resolve(mode string, bundleNames, allow, deny []string) (*Policy, error) {
 func checkEntry(d string) error {
 	host := strings.TrimPrefix(d, ".")
 	if ip := net.ParseIP(host); ip != nil {
-		return fmt.Errorf("allowlist entry %q: IP literals are not supported in this release; use a domain (refusing to drop the entry silently)", d)
+		return fmt.Errorf("allowlist entry %q: IP literals are not supported; use a domain (refusing to drop the entry silently)", d)
 	}
 	if _, _, err := net.ParseCIDR(host); err == nil {
-		return fmt.Errorf("allowlist entry %q: CIDR ranges are not supported in this release; use a domain (refusing to drop the entry silently)", d)
+		return fmt.Errorf("allowlist entry %q: CIDR ranges are not supported; use a domain (refusing to drop the entry silently)", d)
 	}
 	if host == "" || strings.ContainsAny(host, " /:") {
 		return fmt.Errorf("allowlist entry %q: not a valid domain", d)
@@ -221,20 +127,42 @@ func ProxyEnv(proxyURL string) map[string]string {
 // default-deny with an explicit terminal deny, one log line per request
 // including denials, no caching, client-identifying headers stripped, and
 // idle/request timeouts long enough for streamed model responses.
-func (p *Policy) SquidConfig(listenPort int, readTimeout, requestTimeout string) string {
+//
+// It returns an error rather than a best-effort file: a squid.conf squid
+// refuses to parse is a sidecar that exits FATAL before it binds, and every
+// request from the box then fails in a way that reads like a network fault
+// rather than a dead proxy.
+func (p *Policy) SquidConfig(listenPort int, readTimeout, requestTimeout string) (string, error) {
+	read, err := squidDuration("network.proxy.read_timeout", readTimeout)
+	if err != nil {
+		return "", err
+	}
+	request, err := squidDuration("network.proxy.request_timeout", requestTimeout)
+	if err != nil {
+		return "", err
+	}
+
 	var b strings.Builder
 	fmt.Fprintf(&b, "# generated by agentbox; do not edit\n")
 	fmt.Fprintf(&b, "http_port %d\n", listenPort)
-	b.WriteString(`
+	if p.Audit {
+		b.WriteString(`
 # audit trail: one line per request, denials distinguishable
 logformat agentbox %ts.%03tu %>a %Ss/%03>Hs %rm %ru
 access_log stdio:/var/log/squid/access.log agentbox
-cache deny all
+`)
+	} else {
+		// [network].audit = false. Saying so in the generated file matters:
+		// this is the difference between "nothing was denied" and "nothing was
+		// recorded", and `agentbox logs --denied` cannot tell them apart.
+		b.WriteString("\n# [network].audit = false: no request log is kept\naccess_log none\n")
+	}
+	b.WriteString(`cache deny all
 
 # streamed model responses must not be severed mid-flight
 `)
-	fmt.Fprintf(&b, "read_timeout %s\n", squidDuration(readTimeout))
-	fmt.Fprintf(&b, "request_timeout %s\n", squidDuration(requestTimeout))
+	fmt.Fprintf(&b, "read_timeout %s\n", read)
+	fmt.Fprintf(&b, "request_timeout %s\n", request)
 	b.WriteString(`
 # client-identifying headers stripped
 via off
@@ -242,8 +170,13 @@ forwarded_for delete
 request_header_access X-Forwarded-For deny all
 request_header_access Via deny all
 
+# This file replaces squid's shipped squid.conf outright, so its default
+# "deny CONNECT !SSL_ports" is not in force unless it is written here. Without
+# it, allowing a domain for HTTPS would also permit CONNECT to any port on it
+# -- an SSH tunnel out of a box whose allowlist is 443-shaped.
 acl SSL_ports port 443
 acl CONNECT method CONNECT
+http_access deny CONNECT !SSL_ports
 `)
 	for i, d := range p.Deny {
 		fmt.Fprintf(&b, "acl deny%d dstdomain %s\n", i, d)
@@ -255,22 +188,26 @@ acl CONNECT method CONNECT
 			b.WriteString(" " + d)
 		}
 		b.WriteString("\n")
-		b.WriteString("http_access allow CONNECT allowed SSL_ports\n")
 		b.WriteString("http_access allow allowed\n")
 	}
 	b.WriteString("\n# explicit terminal deny (default-deny)\nhttp_access deny all\n")
-	return b.String()
+	return b.String(), nil
 }
 
-func squidDuration(d string) string {
+// squidDuration renders a config duration as a squid time specification.
+//
+// Squid takes "<number> <unit>" and nothing else, so a compound duration must
+// be reduced to a single unit rather than have its suffix swapped: the schema
+// accepts "1h30m", and swapping the trailing "m" yields "1h30 minutes", which
+// squid rejects. Seconds are the one unit every accepted value reduces to.
+func squidDuration(key, d string) (string, error) {
 	d = strings.TrimSpace(d)
-	switch {
-	case strings.HasSuffix(d, "h"):
-		return strings.TrimSuffix(d, "h") + " hours"
-	case strings.HasSuffix(d, "m"):
-		return strings.TrimSuffix(d, "m") + " minutes"
-	case strings.HasSuffix(d, "s"):
-		return strings.TrimSuffix(d, "s") + " seconds"
+	if d == "" {
+		return "", fmt.Errorf("%s is not set; agentbox has no default for it", key)
 	}
-	return d + " minutes"
+	dur, err := time.ParseDuration(d)
+	if err != nil || dur < 0 {
+		return "", fmt.Errorf("%s: %q is not a usable duration (forms like \"30m\", \"1h30m\", \"0\")", key, d)
+	}
+	return fmt.Sprintf("%d seconds", int64(dur/time.Second)), nil
 }

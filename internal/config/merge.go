@@ -1,7 +1,6 @@
 package config
 
 import (
-	"sort"
 	"strings"
 )
 
@@ -13,24 +12,42 @@ import (
 //	"!value"  removes an inherited element equal to "value"
 //
 // Origin tracking records, per dotted key, the name of the layer that
-// supplied the final value (`config --origin`).
+// supplied the final value. It is what resolves a relative
+// [image].dockerfile against the config file that named it, and what the
+// weakening warnings quote when a workspace layer loosens a ranked key.
 
 type Merged struct {
 	Tree   map[string]any
 	Origin map[string]string // dotted key -> layer name
+	// History records every scalar contribution in application order. The
+	// merge itself is last-writer-wins, but a workspace config is committed
+	// by whoever wrote the repository rather than by the person running
+	// agentbox, so we have to be able to answer "what did the user ask for
+	// before the workspace overrode it?" -- see WeakenedByWorkspace.
+	History map[string][]Contribution
+}
+
+// Contribution is one layer's scalar value for one key.
+type Contribution struct {
+	Layer string
+	Value any
 }
 
 func NewMerged() *Merged {
-	return &Merged{Tree: map[string]any{}, Origin: map[string]string{}}
+	return &Merged{
+		Tree:    map[string]any{},
+		Origin:  map[string]string{},
+		History: map[string][]Contribution{},
+	}
 }
 
 // Apply merges layer (already schema-validated) into m, attributing values
 // to layerName.
 func (m *Merged) Apply(tree map[string]any, layerName string) {
-	mergeTables(m.Tree, tree, "", layerName, m.Origin)
+	mergeTables(m.Tree, tree, "", layerName, m.Origin, m.History)
 }
 
-func mergeTables(dst, src map[string]any, prefix, layer string, origin map[string]string) {
+func mergeTables(dst, src map[string]any, prefix, layer string, origin map[string]string, history map[string][]Contribution) {
 	for k, v := range src {
 		path := k
 		if prefix != "" {
@@ -39,24 +56,29 @@ func mergeTables(dst, src map[string]any, prefix, layer string, origin map[strin
 		switch sv := v.(type) {
 		case map[string]any:
 			if dv, ok := dst[k].(map[string]any); ok {
-				mergeTables(dv, sv, path, layer, origin)
+				mergeTables(dv, sv, path, layer, origin, history)
 			} else {
 				fresh := map[string]any{}
-				mergeTables(fresh, sv, path, layer, origin)
+				mergeTables(fresh, sv, path, layer, origin, history)
 				dst[k] = fresh
 			}
 		case []any:
 			prev, _ := dst[k].([]any)
 			merged, contributed := mergeArrays(prev, sv)
 			dst[k] = merged
-			if contributed {
+			// Arrays append, so attribution is a chain rather than a winner:
+			// every layer that put something in (or took something out with
+			// "!entry") is named, in application order. Naming only the last
+			// would credit a repository with an allowlist half of which came
+			// from the user's own config.
+			cur, seen := origin[path]
+			if contributed && seen {
+				origin[path] = cur + "," + layer
+			} else if contributed || !seen {
+				// The first contributor, or a layer that declared the key
+				// empty before anyone had filled it: either way it is the
+				// only attribution there is.
 				origin[path] = layer
-			} else if _, seen := origin[path]; !seen {
-				origin[path] = layer
-			} else {
-				// Array unchanged by this layer; keep prior attribution but
-				// note the append chain.
-				origin[path] = origin[path] + "," + layer
 			}
 		case []map[string]any:
 			// Array of tables ([[workspace.mounts]]): append, no escapes.
@@ -66,6 +88,7 @@ func mergeTables(dst, src map[string]any, prefix, layer string, origin map[strin
 		default:
 			dst[k] = v
 			origin[path] = layer
+			history[path] = append(history[path], Contribution{Layer: layer, Value: v})
 		}
 	}
 }
@@ -96,16 +119,6 @@ func mergeArrays(inherited, src []any) ([]any, bool) {
 		out = append(out, el)
 	}
 	return out, changed
-}
-
-// FlattenOrigins returns sorted "key = value  (layer)" rows for --origin.
-func (m *Merged) FlattenOrigins() []string {
-	keys := make([]string, 0, len(m.Origin))
-	for k := range m.Origin {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 // Lookup returns the value at a dotted path, or nil.

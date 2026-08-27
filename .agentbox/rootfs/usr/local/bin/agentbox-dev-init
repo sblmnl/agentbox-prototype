@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# agentbox-dev-init -- the dev box's entrypoint: bring the nested engine up,
+# then become the command agentbox asked for.
+#
+# There is no init in a box. agentbox creates one with `sleep infinity` as the
+# command, so without this script the nested engine exists only after someone
+# remembers `sudo agentbox-dev-up` -- and because nothing dev-up sets up
+# survives a stop, "someone" means every session, not every box. The symptom of
+# forgetting is never "run dev-up"; it is a docker command failing in the
+# middle of unrelated work.
+#
+# This is the base image's ENTRYPOINT, which works because of a gap agentbox
+# leaves open: agentbox sets no ENTRYPOINT on any image, and the box image
+# itself sets USER, WORKDIR and CMD and *no*
+# entrypoint of its own (internal/image/image.go), and it passes `sleep
+# infinity` as the container's command rather than overriding the entrypoint
+# (internal/backend/vm.go). So this script is inherited through the generated
+# layer and receives that `sleep infinity` as "$@". It execs it at the end, so
+# the box's pid 1 is exactly what it would otherwise have been.
+#
+# Two rules govern everything below.
+#
+#   Never fatal. A failed engine is a degraded rig; an entrypoint that exits is
+#   a box that does not start at all, and `agentbox claude` with it. Every
+#   failure here is recorded and stepped over -- agentbox-dev-doctor is the
+#   loud part, and this script's output is in `agentbox logs`.
+#
+#   Never unbounded. dev-up waits up to 60s on dockerd, but a wedged mount can
+#   outlast that, and until this script execs there is no pid 1 command at all.
+#   The budget below is what stops one bad start from costing the whole box.
+set -u
+
+readonly BUDGET=${AGENTBOX_DEV_INIT_BUDGET:-180}
+
+say() { printf 'agentbox-dev-init: %s\n' "$*" >&2; }
+
+# agentbox-dev-up escalates on its own (its require_root re-execs under sudo,
+# which is NOPASSWD in this image), so there is nothing to escalate here.
+# </dev/null matters for the same reason it does inside dev-up: this process
+# holds the container's stdin, and a child that keeps it open outlives its
+# usefulness.
+start_engine() {
+  command -v agentbox-dev-up >/dev/null 2>&1 || {
+    say "no agentbox-dev-up in this image; leaving the engine down"
+    return 0
+  }
+
+  local rc=0
+  timeout "$BUDGET" agentbox-dev-up </dev/null || rc=$?
+  case "$rc" in
+    0)   say "nested engine ready" ;;
+    124) say "warning: agentbox-dev-up exceeded ${BUDGET}s and was stopped; the box is starting anyway." \
+              "Run \`sudo agentbox-dev-up\` by hand to see where it wedges, then agentbox-dev-doctor." ;;
+    *)   say "warning: agentbox-dev-up failed (exit $rc); the box is starting anyway." \
+              "Run agentbox-dev-doctor for what still works, and see /var/log/agentbox-dev/dockerd.log." ;;
+  esac
+  return 0
+}
+
+# Nothing to hand off to means this was run as a plain command rather than as
+# the entrypoint. Do the setup and say so, rather than exec'ing nothing.
+if [ "$#" -eq 0 ]; then
+  start_engine
+  exit 0
+fi
+
+start_engine
+exec "$@"

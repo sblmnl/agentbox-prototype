@@ -27,7 +27,6 @@ const (
 	kFloat
 	kStringList
 	kStringMap // table of string -> string
-	kTableList // array of tables (workspace.mounts)
 	kDuration  // "30m", "1h", "0"
 	kSize      // "8g", "512m"
 	kNumber    // int or float (resources.cpus)
@@ -40,37 +39,18 @@ type keySpec struct {
 }
 
 // schema maps dotted key paths to their spec. A "*" component matches any
-// single key (open key sets: toolchains, variables).
+// single key (the one open key set is [variables]).
 var schema = map[string]keySpec{
-	"version": {kind: kInt},
-	"extends": {kind: kString},
-
-	"box.name":            {kind: kString},
-	"box.profile":         {kind: kString},
 	"box.default_command": {kind: kCommand},
-	"box.default_agent":   {kind: kString},
-	"box.idle_timeout":    {kind: kDuration},
 
-	"project.max_boxes": {kind: kInt},
-
-	"workspace.mount":     {kind: kString},
-	"workspace.readonly":  {kind: kBool},
-	"workspace.tree_mode": {kind: kString, enum: []string{"auto", "shared", "worktree", "copy"}},
-	"workspace.mounts":    {kind: kTableList},
-
-	"toolchains.*": {kind: kString},
+	"workspace.mount":    {kind: kString},
+	"workspace.readonly": {kind: kBool},
 
 	"image.ref":        {kind: kString},
-	"image.base":       {kind: kString},
 	"image.dockerfile": {kind: kString},
-	"image.packages":   {kind: kStringList},
 	"image.build_args": {kind: kStringMap},
 
-	"agents.install": {kind: kStringList},
-	"agents.channel": {kind: kString, enum: []string{"stable", "latest"}},
-
-	"network.mode":                  {kind: kString, enum: []string{"none", "proxy", "open"}},
-	"network.bundles":               {kind: kStringList},
+	"network.mode":                  {kind: kString, enum: []string{"off", "proxy", "open"}},
 	"network.allow":                 {kind: kStringList},
 	"network.deny":                  {kind: kStringList},
 	"network.audit":                 {kind: kBool},
@@ -85,7 +65,6 @@ var schema = map[string]keySpec{
 
 	"security.min_isolation": {kind: kString, enum: []string{"container", "vm"}},
 	"security.backend":       {kind: kString, enum: []string{"container", "vm"}},
-	"security.strip_setuid":  {kind: kBool},
 	"security.mask_mode":     {kind: kString, enum: []string{"auto", "view", "filter"}},
 
 	"security.container.read_only_root":    {kind: kBool},
@@ -93,18 +72,16 @@ var schema = map[string]keySpec{
 	"security.container.cap_drop":          {kind: kStringList},
 	"security.container.cap_add":           {kind: kStringList},
 	"security.container.userns":            {kind: kString, enum: []string{"auto", "keep-id", "host", "off"}},
-	"security.container.seccomp":           {kind: kString},
-	// guest_root exists under container solely to be explicit; "deny" is the
-	// only accepted value.
-	"security.container.guest_root": {kind: kString, enum: []string{"deny"}},
+	// Not an enum: "default" and "unconfined" are the two names, and anything
+	// else is a path to a seccomp profile the project ships. The path is
+	// checked for readability where the spec is built, so a typo is an error
+	// naming the file rather than an engine failure at create time.
+	"security.container.seccomp": {kind: kString},
 
-	// "krun"/"libkrun" stay in these enums on purpose, though the vm tier
-	// refuses them: parsing the value is what lets backend.ResolveVMRuntime
-	// answer with the specific reason (crun implements no exec —
-	// containers/crun#2090) instead of a generic unknown-value error that
-	// explains nothing. Do not "tidy" them out.
-	"security.vm.hypervisor":     {kind: kString, enum: []string{"auto", "qemu", "cloud-hypervisor", "libkrun"}},
-	"security.vm.runtime":        {kind: kString, enum: []string{"auto", "kata", "krun"}},
+	// The vm tier is Kata via a container engine. There is no hypervisor or
+	// runtime key: offering a choice agentbox cannot honor is how the krun
+	// mess happened -- a value that parsed, selected, created a box, and then
+	// could not be entered.
 	"security.vm.guest_root":     {kind: kString, enum: []string{"allow", "deny"}},
 	"security.vm.nested_docker":  {kind: kBool},
 	"security.vm.memory_backing": {kind: kString, enum: []string{"balloon", "prealloc"}},
@@ -115,16 +92,16 @@ var schema = map[string]keySpec{
 
 	"variables.*":                 {kind: kString},
 	"variables.passthrough.names": {kind: kStringList},
+}
 
-	"hooks.pre_up":   {kind: kStringList},
-	"hooks.post_up":  {kind: kStringList},
-	"hooks.pre_exec": {kind: kCommand},
-
-	// User/system-level only, but statically valid anywhere per schema; the
-	// loader rejects [limits] in a workspace config separately.
-	"limits.max_boxes":        {kind: kInt},
-	"limits.max_total_memory": {kind: kSize},
-	"limits.on_limit":         {kind: kString, enum: []string{"error", "reap-idle"}},
+// reservedTables names paths that are tables in the schema but sit inside an
+// open key set, so a scalar written there gets an error saying what the path
+// actually is. Without it, `passthrough = "HOME"` matches the `variables.*`
+// wildcard, validates as a string, and is then dropped by Decode -- a silently
+// ignored key, which is the one thing this schema does not permit.
+var reservedTables = map[string]string{
+	"variables.passthrough": "[variables.passthrough] is a table, not a variable: " +
+		"write `names = [\"HOME\", \"..\"]` under it to forward host variables by name",
 }
 
 // scopedLeafOwner maps a bare backend-specific key name to the scoped table
@@ -137,11 +114,9 @@ var scopedLeafOwner = map[string]string{
 	"cap_add":           "security.container",
 	"userns":            "security.container",
 	"seccomp":           "security.container",
-	"hypervisor":        "security.vm",
 	"nested_docker":     "security.vm",
 	"memory_backing":    "security.vm",
-	// guest_root is legal in both scoped tables and nowhere else.
-	"guest_root": "security.container or security.vm",
+	"guest_root":        "security.vm",
 }
 
 // KeyScope returns the scope of a dotted key path.
@@ -158,6 +133,14 @@ func KeyScope(path string) Scope {
 func lookupSpec(path string) (keySpec, bool) {
 	if s, ok := schema[path]; ok {
 		return s, true
+	}
+	// A path with schema keys nested under it is a table, never a wildcard
+	// leaf. Without this, `variables.*` swallows `variables.passthrough` and
+	// validates that table against a string -- which made the
+	// [variables.passthrough] block published in the documentation a hard
+	// schema error, and left variables.passthrough.names unreachable.
+	if hasSchemaUnder(path) {
+		return keySpec{}, false
 	}
 	// Wildcard: replace the final component with "*".
 	if i := strings.LastIndex(path, "."); i > 0 {
@@ -222,6 +205,12 @@ func (s keySpec) validate(path string, v any) error {
 				return fmt.Errorf("%s: array elements must be strings, got %T", path, el)
 			}
 		}
+		// An empty argv is not a command. It would otherwise pass the
+		// required-key check and leave agentbox with nothing to run and a
+		// default to invent, which is the one thing it does not do.
+		if s.kind == kCommand && len(list) == 0 {
+			return fmt.Errorf("%s: must name a command to run (an empty list leaves agentbox nothing to start)", path)
+		}
 	case kStringMap:
 		m, ok := v.(map[string]any)
 		if !ok {
@@ -232,49 +221,6 @@ func (s keySpec) validate(path string, v any) error {
 				return fmt.Errorf("%s.%s: expected string, got %T", path, k, el)
 			}
 		}
-	case kTableList:
-		list, ok := v.([]map[string]any)
-		if !ok {
-			// BurntSushi may decode [[x]] as []map[string]any or []any.
-			if la, ok2 := v.([]any); ok2 {
-				for _, el := range la {
-					if _, ok3 := el.(map[string]any); !ok3 {
-						return bad("array of tables")
-					}
-				}
-				return validateMountTables(path, la)
-			}
-			return bad("array of tables")
-		}
-		anys := make([]any, len(list))
-		for i, m := range list {
-			anys[i] = m
-		}
-		return validateMountTables(path, anys)
-	}
-	return nil
-}
-
-var mountKeys = map[string]bool{"source": true, "target": true, "mode": true}
-
-func validateMountTables(path string, list []any) error {
-	for i, el := range list {
-		m := el.(map[string]any)
-		for k, v := range m {
-			if !mountKeys[k] {
-				return fmt.Errorf("%s[%d]: unknown key %q", path, i, k)
-			}
-			s, ok := v.(string)
-			if !ok {
-				return fmt.Errorf("%s[%d].%s: expected string", path, i, k)
-			}
-			if k == "mode" && s != "ro" && s != "rw" {
-				return fmt.Errorf("%s[%d].mode: invalid value %q (one of: ro, rw)", path, i, s)
-			}
-		}
-		if m["source"] == nil || m["target"] == nil {
-			return fmt.Errorf("%s[%d]: source and target are required", path, i)
-		}
 	}
 	return nil
 }
@@ -282,8 +228,6 @@ func validateMountTables(path string, list []any) error {
 // ValidateTree walks a raw decoded TOML tree and returns every schema error:
 // unknown keys (hard errors), type errors, enum violations, and
 // backend-scope violations with a message naming the correct location.
-// prefix is "" for a top-level layer or "profiles.NAME" when validating a
-// profile overlay body.
 func ValidateTree(tree map[string]any) []error {
 	var errs []error
 	walkTree(tree, "", &errs)
@@ -296,28 +240,6 @@ func walkTree(tree map[string]any, prefix string, errs *[]error) {
 		path := k
 		if prefix != "" {
 			path = prefix + "." + k
-		}
-
-		// Profile overlays validate their body as a top-level tree.
-		if path == "profiles" {
-			profs, ok := v.(map[string]any)
-			if !ok {
-				*errs = append(*errs, fmt.Errorf("profiles: expected table"))
-				continue
-			}
-			for name, body := range profs {
-				b, ok := body.(map[string]any)
-				if !ok {
-					*errs = append(*errs, fmt.Errorf("profiles.%s: expected table", name))
-					continue
-				}
-				var perrs []error
-				walkTree(b, "", &perrs)
-				for _, e := range perrs {
-					*errs = append(*errs, fmt.Errorf("profiles.%s: %w", name, e))
-				}
-			}
-			continue
 		}
 
 		if spec, ok := lookupSpec(path); ok {
@@ -333,7 +255,12 @@ func walkTree(tree map[string]any, prefix string, errs *[]error) {
 			continue
 		}
 
-		// Unknown key. Distinguish a scope violation from a typo.
+		// Unknown key. Distinguish a reserved table and a scope violation
+		// from a typo.
+		if why, reserved := reservedTables[path]; reserved {
+			*errs = append(*errs, fmt.Errorf("%s: %s", path, why))
+			continue
+		}
 		leaf := k
 		if owner, scoped := scopedLeafOwner[leaf]; scoped {
 			*errs = append(*errs, fmt.Errorf(

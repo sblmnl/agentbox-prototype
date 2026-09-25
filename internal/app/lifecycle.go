@@ -182,13 +182,66 @@ func shouldBuildImage(rebuild, localBuild, created bool) bool {
 	return rebuild || (localBuild && !created)
 }
 
-// ensureUp creates backend resources and starts the box.
-func (c *Ctx) ensureUp(meta *state.BoxMeta, plan *Plan) error {
-	be, err := c.activeBackend(meta)
-	if err != nil {
-		return err
+// boxIsUp reports whether the box already exists in the runtime and is
+// running, which is the case in which the run path has no lifecycle work to
+// do. --rebuild is lifecycle work by definition, so it never reports up.
+func (c *Ctx) boxIsUp(be backend.Backend, plan *Plan) bool {
+	if c.Opts.Rebuild {
+		return false
+	}
+	st, err := be.Inspect(plan.ResourceName)
+	return err == nil && st.Running
+}
+
+// acquireRunLock brings the box up if it needs bringing up and returns the
+// shared lock the exec then runs under.
+//
+// The lifecycle phase is conditional, and that is the whole point. A box that
+// is already running needs nothing from it, but the shared run lock is held
+// for the entire lifetime of an in-box command — an interactive agent, for
+// hours — and flock(2) refuses LOCK_EX while any LOCK_SH is held. Taking the
+// exclusive lock unconditionally therefore made every session after the first
+// block on the sessions already inside the box and fail on lockTimeout, which
+// is the exact serialization the two-phase split exists to avoid.
+//
+// Skipping the phase is safe rather than racy: `down`, `rm` and creation all
+// take the exclusive lock, so once the shared lock is held the box cannot be
+// torn down under it. Only the window between the probe and the acquisition is
+// open, which is why the probe is repeated once the lock is held.
+func (c *Ctx) acquireRunLock(be backend.Backend, meta *state.BoxMeta, plan *Plan) (*state.Lock, error) {
+	if c.boxIsUp(be, plan) {
+		lock, err := c.Store.LockBoxShared(c.Key)
+		if err != nil {
+			return nil, Softwaref("%v", err)
+		}
+		if c.boxIsUp(be, plan) {
+			return lock, nil
+		}
+		// Stopped while we waited: fall through to the lifecycle phase, which
+		// needs the exclusive lock this one would block.
+		lock.Release()
 	}
 
+	upLock, err := c.Store.LockBoxExclusive(c.Key)
+	if err != nil {
+		return nil, Softwaref("%v", err)
+	}
+	err = c.ensureUp(be, meta, plan)
+	upLock.Release()
+	if err != nil {
+		return nil, err
+	}
+
+	lock, err := c.Store.LockBoxShared(c.Key)
+	if err != nil {
+		return nil, Softwaref("%v", err)
+	}
+	return lock, nil
+}
+
+// ensureUp creates backend resources and starts the box. It runs under the
+// exclusive box lock.
+func (c *Ctx) ensureUp(be backend.Backend, meta *state.BoxMeta, plan *Plan) error {
 	st, ierr := be.Inspect(plan.ResourceName)
 	created := ierr == nil
 

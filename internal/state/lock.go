@@ -17,6 +17,13 @@ import (
 //	create/remove/recreate/start/stop a box -> exclusive box lock
 //	run against a running box               -> shared box lock
 //
+// The shared lock is held for the whole lifetime of an in-box command, which
+// for an agent is hours, and flock(2) refuses LOCK_EX while any LOCK_SH is
+// held. So a caller must take the exclusive lock only when it has lifecycle
+// work to actually do: taking it to *discover* that a box is already up blocks
+// on every session already inside that box and fails on lockTimeout. That is
+// what acquireRunLock's fast path is for.
+//
 // Locks are flock(2)-based: a lock dies with its holder, so a killed
 // process cannot leave a stale lock — acquisition succeeds and the pid file
 // content is simply outdated. Timeouts name the recorded holder pid rather

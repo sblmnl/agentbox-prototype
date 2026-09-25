@@ -51,9 +51,11 @@ agentbox makes the confined path the zero-config path:
   matched files from the guest — reads return empty, writes never reach the
   host.
 - **One box per project directory.** `cd` into a project and you are in its
-  box: nothing to name, nothing to list, nothing to pick. Want a second box?
-  Make a second directory — `git worktree add ../feature` gets its own box,
-  on its own branch, for free.
+  box: nothing to name, nothing to list, nothing to pick. One box takes as many
+  concurrent sessions as you start — run agents in parallel in the same box by
+  running `agentbox` in as many terminals as you like. Want a second *box*, with
+  its own filesystem and its own branch? Make a second directory:
+  `git worktree add ../feature` gets one for free.
 - **Honest about what it guarantees.** `agentbox status` always names the
   backend, isolation tier, egress mode and mask mode in force, and every
   invocation that starts a box prints the same line.

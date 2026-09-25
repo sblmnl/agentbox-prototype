@@ -1,11 +1,14 @@
 package app
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sblmnl/agentbox/internal/backend"
 	"github.com/sblmnl/agentbox/internal/config"
@@ -820,10 +823,48 @@ func TestStatusAnswersWhenNoBackendIsAvailable(t *testing.T) {
 	}
 }
 
-// The run path takes the exclusive lock for ensureUp and the shared one for
-// the exec that follows. The two-phase hold rests on two properties: the
-// hand-off must not deadlock against itself, and the shared phase must still
-// admit a second command, or an interactive shell would serialize the box.
+// fakeBackend is an engine that records what the lock path asked of it. The
+// lifecycle phase is the thing under test, so what matters is whether Start
+// was reached, not what it would have done.
+type fakeBackend struct {
+	running bool
+	started int
+	created int
+}
+
+func (b *fakeBackend) Name() string       { return "container" }
+func (b *fakeBackend) Tier() backend.Tier { return backend.TierContainer }
+func (b *fakeBackend) Inspect(string) (backend.State, error) {
+	if !b.running {
+		return backend.State{}, errors.New("no such box")
+	}
+	return backend.State{Running: true, Status: "running"}, nil
+}
+func (b *fakeBackend) Create(*backend.BoxSpec) error {
+	b.created++
+	return nil
+}
+func (b *fakeBackend) Start(*backend.BoxSpec) error {
+	b.started++
+	b.running = true
+	return nil
+}
+func (b *fakeBackend) BuildImage(string, string, map[string]string, bool) error { return nil }
+func (b *fakeBackend) PrepareRootfs(*backend.BoxSpec) error                     { return nil }
+func (b *fakeBackend) SetupShare(*backend.BoxSpec) error                        { return nil }
+func (b *fakeBackend) CreateNetwork(*backend.BoxSpec) error                     { return nil }
+func (b *fakeBackend) CreatePersistentState(*backend.BoxSpec) error             { return nil }
+func (b *fakeBackend) Remove(string, bool) error                                { return nil }
+func (b *fakeBackend) Exec(string, backend.ExecSpec) (int, error)               { return 0, nil }
+func (b *fakeBackend) Logs(string, bool, bool) error                            { return nil }
+func (b *fakeBackend) RemoveImage(string) error                                 { return nil }
+func (b *fakeBackend) ProxyLogCmd(string, bool) *exec.Cmd                       { return nil }
+
+// The run path takes the exclusive lock for the lifecycle phase and the shared
+// one for the exec that follows. The two-phase hold rests on two properties:
+// the hand-off must not deadlock against itself, and the shared phase must
+// still admit a second command, or an interactive shell would serialize the
+// box.
 func TestRunLockPhases(t *testing.T) {
 	opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
 	c, err := Resolve(opts)
@@ -834,7 +875,7 @@ func TestRunLockPhases(t *testing.T) {
 
 	up, err := c.Store.LockBoxExclusive(c.Key)
 	if err != nil {
-		t.Fatalf("ensureUp phase could not take the exclusive lock: %v", err)
+		t.Fatalf("lifecycle phase could not take the exclusive lock: %v", err)
 	}
 	up.Release()
 
@@ -848,6 +889,86 @@ func TestRunLockPhases(t *testing.T) {
 		t.Fatalf("a second command must be able to run in a box that already has one: %v", err)
 	}
 	second.Release()
+}
+
+// A session arriving at a box that already has one in it must not touch the
+// exclusive lock. The shared run lock is held for as long as the first command
+// runs, and flock(2) refuses LOCK_EX while any LOCK_SH is held, so a
+// lifecycle phase that ran unconditionally would spin for lockTimeout and fail
+// -- every concurrent agent after the first, in a tool whose whole point is
+// running them. Holding the first lock for real, rather than asserting on lock
+// order, is what makes this catch a regression: the failure is a timeout.
+func TestSecondSessionDoesNotBlockOnTheFirst(t *testing.T) {
+	opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedBox(t, c)
+	meta, err := c.Store.LoadBox(c.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := c.BuildPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := &fakeBackend{running: true}
+
+	// Session 1 is mid-exec: it holds the shared lock and will keep holding it.
+	first, err := c.acquireRunLock(be, meta, plan)
+	if err != nil {
+		t.Fatalf("first session: %v", err)
+	}
+	defer first.Release()
+
+	done := make(chan error, 1)
+	go func() {
+		lock, err := c.acquireRunLock(be, meta, plan)
+		if lock != nil {
+			lock.Release()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("second session could not start in a box that already has one: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		// Well under lockTimeout: if it is still waiting, it is waiting on the
+		// exclusive lock and the fast path is gone.
+		t.Fatal("second session blocked on the first; the lifecycle phase is taking the exclusive lock against a running box")
+	}
+}
+
+// The fast path must not skip the lifecycle phase for a box that is not
+// running: the exec would land on a box that does not exist.
+func TestRunLockBringsUpAStoppedBox(t *testing.T) {
+	opts, _ := testEnv(t, map[string]string{"agentbox.toml": ""}, containerOnly())
+	c, err := Resolve(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedBox(t, c)
+	meta, err := c.Store.LoadBox(c.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := c.BuildPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := &fakeBackend{running: false}
+	lock, err := c.acquireRunLock(be, meta, plan)
+	if err != nil {
+		t.Fatalf("acquireRunLock: %v", err)
+	}
+	defer lock.Release()
+	if be.created == 0 || be.started == 0 {
+		t.Errorf("a stopped box was not brought up: created=%d started=%d; the lifecycle phase was skipped",
+			be.created, be.started)
+	}
 }
 
 // What `agentbox init` writes must be complete on its own. There is no

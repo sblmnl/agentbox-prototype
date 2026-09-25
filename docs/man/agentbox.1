@@ -31,6 +31,16 @@ second root \(em
 is a different directory, so it gets its own box, on its own branch, for
 free.
 .PP
+One box per root is not one session per box. A box takes as many concurrent
+commands as you start in it: run
+.B agentbox
+in several terminals against the same project and each gets its own session in
+the same box, sharing its filesystem and its network policy. Only tearing a box
+down or rebuilding it
+.RB ( down ", " rm ", " \-\-recreate )
+needs exclusive access, and those refuse rather than pull a box out from under a
+running session.
+.PP
 The first non-flag argument is
 .I interpreted:
 if it names a reserved subcommand it dispatches to that subcommand;

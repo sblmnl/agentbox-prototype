@@ -53,25 +53,20 @@ func (c *Ctx) CmdRun(argv []string) (int, error) {
 		}
 	}
 
-	// Two phases, two locks. ensureUp creates networks, containers and
-	// persistent state, so it takes the exclusive lock: without it two
-	// invocations in one workspace both see the box absent and both try to
-	// create it. The exec that follows takes the shared lock, because
-	// concurrent commands in one box are ordinary and holding the exclusive
-	// lock for the lifetime of a shell would serialize them.
-	upLock, err := c.Store.LockBoxExclusive(c.Key)
-	if err != nil {
-		return 0, Softwaref("%v", err)
-	}
-	err = c.ensureUp(meta, plan)
-	upLock.Release()
+	be, err := c.activeBackend(meta)
 	if err != nil {
 		return 0, err
 	}
 
-	lock, err := c.Store.LockBoxShared(c.Key)
+	// Two phases, two locks. Creating networks, containers and persistent
+	// state takes the exclusive lock: without it two invocations in one
+	// workspace both see the box absent and both try to create it. The exec
+	// that follows takes the shared lock, because concurrent commands in one
+	// box are ordinary and holding the exclusive lock for the lifetime of a
+	// shell would serialize them.
+	lock, err := c.acquireRunLock(be, meta, plan)
 	if err != nil {
-		return 0, Softwaref("%v", err)
+		return 0, err
 	}
 	defer lock.Release()
 
@@ -79,10 +74,6 @@ func (c *Ctx) CmdRun(argv []string) (int, error) {
 
 	if len(argv) == 0 {
 		argv = c.Cfg.Config.Box.DefaultCommand
-	}
-	be, err := c.activeBackend(meta)
-	if err != nil {
-		return 0, err
 	}
 	code, err := be.Exec(plan.ResourceName, backend.ExecSpec{
 		Argv:    argv,
@@ -194,14 +185,19 @@ func (c *Ctx) CmdUp() error {
 			return err
 		}
 	}
-	lock, err := c.Store.LockBoxExclusive(c.Key)
+	be, err := c.activeBackend(meta)
 	if err != nil {
-		return Softwaref("%v", err)
-	}
-	defer lock.Release()
-	if err := c.ensureUp(meta, plan); err != nil {
 		return err
 	}
+	// The same two-phase acquisition the run path uses, for the same reason:
+	// `up` against a box that is already running has no lifecycle work to do,
+	// and taking the exclusive lock to find that out would fail against a box
+	// with sessions in it — the state `up` is most likely to be asked about.
+	lock, err := c.acquireRunLock(be, meta, plan)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
 	c.posture(plan)
 	return nil
 }

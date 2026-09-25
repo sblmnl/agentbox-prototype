@@ -12,7 +12,6 @@
 # on every invocation. That is working as intended, not noise to suppress:
 # .agentbox/README.md has a section on what each one buys. Anyone who clones
 # this repository gets this box, so the warnings are also how they find out.
-version = 1
 
 [image]
 # Built by `make dev-image` from agentbox.dockerfile at the repository root:

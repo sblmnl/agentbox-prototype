@@ -542,6 +542,35 @@ func TestSetattrTruncateAndGetattr(t *testing.T) {
 	}
 }
 
+// The kernel forwards a guest's O_NOFOLLOW in OPEN flags. The daemon
+// reopens through /proc/self/fd/N, itself a symlink, so passing the flag
+// through answered every such open ELOOP ("too many levels of symbolic
+// links") on an ordinary file.
+func TestOpenIgnoresNofollow(t *testing.T) {
+	h := newHarness(t, testPatterns, testTree())
+
+	errno, entry := h.lookup(rootNodeID, "main.go")
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	var in bytes.Buffer
+	encode(&in, &openIn{Flags: uint32(os.O_RDONLY | syscall.O_NOFOLLOW)})
+	errno, payload := h.roundtrip(opOpen, entry.Nodeid, in.Bytes())
+	if errno != 0 {
+		t.Fatalf("OPEN main.go with O_NOFOLLOW: %v", errno)
+	}
+	var open openOut
+	if err := decode(payload, &open); err != nil {
+		t.Fatal(err)
+	}
+	var r bytes.Buffer
+	encode(&r, &readIn{Fh: open.Fh, Offset: 0, Size: 4096})
+	errno, payload = h.roundtrip(opRead, entry.Nodeid, r.Bytes())
+	if errno != 0 || string(payload) != "package main\n" {
+		t.Fatalf("READ = %v %q", errno, payload)
+	}
+}
+
 func TestReadlinkAndSymlinkVisible(t *testing.T) {
 	h := newHarness(t, testPatterns, testTree())
 

@@ -106,7 +106,12 @@ not depend on the guest's privilege level.
 
 Under `view` mode, matched files read as empty and refuse writes; matched
 directories appear empty, with writes landing in memory and never reaching
-the host. Under `filter` mode (`vm` tier), the workspace is served by
+the host. A matched symlink is masked as itself, like a file: what it points
+at is never touched, whether inside the tree or out of it. Under the `vm`
+tier's host-side view, every mask is placed on the path resolved beneath the
+workspace without following any symlink, and a path that only resolves
+through one — or that has changed kind since the mask set was computed —
+stops the box from starting rather than being mounted. Under `filter` mode (`vm` tier), the workspace is served by
 agentbox's own share daemon — which may run unprivileged, mounting through
 the setuid `fusermount3` helper, without weakening any of what follows: the
 enforcement point is the daemon's position outside the guest, not the

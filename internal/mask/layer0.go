@@ -9,44 +9,137 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 )
 
 // ApplyLayer0 applies the mount plan in the *current* mount namespace. The
 // caller is responsible for having entered a private namespace first
-// (unshare(CLONE_NEWNS) plus MS_PRIVATE remount of "/"): Layer 0 masks live
-// in a host-side namespace that the guest cannot unmount, which is
-// what makes them independent of guest privilege.
+// (unshare(CLONE_NEWNS) plus MS_PRIVATE remount of "/"), or for having made
+// root a private mount (BuildView): Layer 0 masks live in a host-side
+// namespace that the guest cannot unmount, which is what makes them
+// independent of guest privilege.
+//
+// Every target must lie beneath root, and is resolved beneath it without
+// following a single symlink; the mount is then placed on the inode that
+// resolution pinned, never on a path. mount(2) follows symlinks in its
+// target, so mounting by path would turn a masked `.env -> ../main/.env`
+// into /dev/null bound over the host's real file -- outside the view, in
+// the host namespace, where the host then reads it empty and writes into
+// /dev/null. The tree is guest-writable, so that is also a link the guest
+// can plant. A masked symlink is instead covered itself, as a file.
 //
 // Requires CAP_SYS_ADMIN in the active user namespace. The container
 // backend can instead express the same plan as runtime mounts; the virtiofs
 // share daemon serves the view for the vm backend.
-func ApplyLayer0(ops []MountOp) error {
+func ApplyLayer0(root string, ops []MountOp) error {
+	rootfd, err := syscall.Open(root, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("opening mask root %s: %w", root, err)
+	}
+	defer syscall.Close(rootfd)
 	for _, op := range ops {
-		switch op.Mechanism {
-		case MechDevNull:
-			if err := syscall.Mount("/dev/null", op.Target, "", syscall.MS_BIND, ""); err != nil {
-				return fmt.Errorf("bind /dev/null over %s: %w", op.Target, err)
-			}
-			if op.ReadOnly {
-				if err := syscall.Mount("", op.Target, "",
-					syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY, ""); err != nil {
-					return fmt.Errorf("remounting %s read-only: %w", op.Target, err)
-				}
-			}
-		case MechTmpfs:
-			opts := ""
-			if op.TmpfsSize != "" {
-				opts = "size=" + op.TmpfsSize
-			}
-			// noexec: only /tmp needs exec (Appendix A); mask overlays never do.
-			if err := syscall.Mount("tmpfs", op.Target, "tmpfs",
-				syscall.MS_NOEXEC|syscall.MS_NOSUID|syscall.MS_NODEV, opts); err != nil {
-				return fmt.Errorf("tmpfs over %s: %w", op.Target, err)
-			}
+		rel, err := filepath.Rel(root, op.Target)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+			return fmt.Errorf("mask target %s is not beneath %s", op.Target, root)
+		}
+		if err := applyOp(rootfd, rel, op); err != nil {
+			return err
 		}
 	}
 	return nil
 }
+
+func applyOp(rootfd int, rel string, op MountOp) error {
+	fd, err := openBeneath(rootfd, rel)
+	if err != nil {
+		return fmt.Errorf("resolving mask target %s: %w (refusing to mount through a symlink or outside the tree)", op.Target, err)
+	}
+	defer syscall.Close(fd)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("stat %s: %w", op.Target, err)
+	}
+	isDir := st.Mode&syscall.S_IFMT == syscall.S_IFDIR
+
+	switch op.Mechanism {
+	case MechDevNull:
+		if isDir {
+			return fmt.Errorf("mask target %s is now a directory but was planned as a file; the tree changed under the mask set", op.Target)
+		}
+		if err := syscall.Mount("/dev/null", procFD(fd), "", syscall.MS_BIND, ""); err != nil {
+			return fmt.Errorf("bind /dev/null over %s: %w", op.Target, err)
+		}
+		if op.ReadOnly {
+			// fd pins the inode beneath the new mount; resolving again
+			// crosses onto the mount itself, which is what a remount needs.
+			top, err := openBeneath(rootfd, rel)
+			if err != nil {
+				return fmt.Errorf("resolving %s after masking it: %w", op.Target, err)
+			}
+			defer syscall.Close(top)
+			// A bind remount must restate the flags it keeps; inside a user
+			// namespace dropping a locked one (nosuid, nodev) is EPERM.
+			var sf syscall.Statfs_t
+			if err := syscall.Fstatfs(top, &sf); err != nil {
+				return fmt.Errorf("statfs %s: %w", op.Target, err)
+			}
+			const kept = syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC |
+				syscall.MS_NOATIME | syscall.MS_NODIRATIME | syscall.MS_RELATIME
+			flags := uintptr(sf.Flags)&kept | syscall.MS_REMOUNT | syscall.MS_BIND | syscall.MS_RDONLY
+			if err := syscall.Mount("", procFD(top), "", flags, ""); err != nil {
+				return fmt.Errorf("remounting %s read-only: %w", op.Target, err)
+			}
+		}
+	case MechTmpfs:
+		if !isDir {
+			return fmt.Errorf("mask target %s is no longer a directory but was planned as one; the tree changed under the mask set", op.Target)
+		}
+		opts := ""
+		if op.TmpfsSize != "" {
+			opts = "size=" + op.TmpfsSize
+		}
+		// noexec: only /tmp needs exec (Appendix A); mask overlays never do.
+		if err := syscall.Mount("tmpfs", procFD(fd), "tmpfs",
+			syscall.MS_NOEXEC|syscall.MS_NOSUID|syscall.MS_NODEV, opts); err != nil {
+			return fmt.Errorf("tmpfs over %s: %w", op.Target, err)
+		}
+	}
+	return nil
+}
+
+// Linux constants and the openat2 syscall number (unified across
+// architectures from 424 on), none of which the syscall package exports.
+const (
+	oPath             = 0x200000 // O_PATH
+	sysOpenat2        = 437
+	resolveNoSymlinks = 0x04 // RESOLVE_NO_SYMLINKS (implies RESOLVE_NO_MAGICLINKS)
+	resolveBeneath    = 0x08 // RESOLVE_BENEATH
+)
+
+// openBeneath pins rel beneath dirfd as an O_PATH descriptor, refusing any
+// symlink along the way and any escape from dirfd. A trailing symlink is
+// returned as itself (O_PATH|O_NOFOLLOW), so a mask can cover the link
+// without ever touching what it points at.
+func openBeneath(dirfd int, rel string) (int, error) {
+	p, err := syscall.BytePtrFromString(rel)
+	if err != nil {
+		return -1, err
+	}
+	how := struct{ flags, mode, resolve uint64 }{
+		flags:   oPath | syscall.O_NOFOLLOW | syscall.O_CLOEXEC,
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
+	fd, _, e := syscall.Syscall6(sysOpenat2, uintptr(dirfd), uintptr(unsafe.Pointer(p)),
+		uintptr(unsafe.Pointer(&how)), unsafe.Sizeof(how), 0, 0)
+	if e != 0 {
+		return -1, e
+	}
+	return int(fd), nil
+}
+
+// procFD names a pinned descriptor for mount(2): the magic link resolves
+// to the inode itself, so nothing in the tree is re-resolved.
+func procFD(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
 
 // EnterPrivateNamespace unshares the mount namespace and makes every mount
 // private so mask mounts do not propagate back to the host view.
@@ -84,7 +177,7 @@ func BuildView(treeRoot, viewRoot string, ops []MountOp) error {
 		_ = syscall.Unmount(viewRoot, syscall.MNT_DETACH)
 		return fmt.Errorf("making view %s private: %w", viewRoot, err)
 	}
-	if err := ApplyLayer0(ops); err != nil {
+	if err := ApplyLayer0(viewRoot, ops); err != nil {
 		_ = syscall.Unmount(viewRoot, syscall.MNT_DETACH)
 		return err
 	}

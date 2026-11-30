@@ -103,7 +103,13 @@ Masking constructs the masked view on the host side of the filesystem
 boundary and presents that to the guest, so enforcement does not depend on
 the guest's privilege level. Under view mode, matched files are covered
 read-only (reads return EOF, writes fail) and matched directories appear
-empty, with writes landing in memory and never reaching the host. Under
+empty, with writes landing in memory and never reaching the host. A matched
+symlink is masked as itself, like a file; what it points at is never
+touched. Under the vm tier's host-side view, every mask is placed on the
+path resolved beneath the workspace without following any symlink, and a
+path that only resolves through one, or that has changed kind since the
+mask set was computed, stops the box from starting rather than being
+mounted. Under
 filter mode (vm tier), the workspace is served by agentbox's own share
 daemon evaluating the patterns at every lookup: a masked path answers
 ENOENT and is omitted from directory listings, and creating, linking, or

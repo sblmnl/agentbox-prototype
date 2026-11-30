@@ -716,8 +716,11 @@ func (f *FS) Open(nodeid uint64, flags uint32) (openOut, syscall.Errno) {
 		return openOut{}, errno
 	}
 	// The inode is already pinned; reopen it through /proc with the
-	// requested access mode. Creation-family bits never apply here.
-	oflags := int(flags) &^ (syscall.O_CREAT | syscall.O_EXCL | syscall.O_NOCTTY)
+	// requested access mode. Creation-family bits never apply here, and
+	// neither does O_NOFOLLOW: the guest kernel has already resolved the
+	// name to this inode, but /proc/self/fd/N is itself a symlink, so
+	// passing a guest's O_NOFOLLOW through fails every such open ELOOP.
+	oflags := int(flags) &^ (syscall.O_CREAT | syscall.O_EXCL | syscall.O_NOCTTY | syscall.O_NOFOLLOW)
 	fd, err := syscall.Open(procPath(n.fd), oflags, 0)
 	if err != nil {
 		return openOut{}, errnoOf(err)

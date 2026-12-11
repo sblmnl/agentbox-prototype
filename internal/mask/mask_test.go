@@ -145,7 +145,7 @@ func TestLayer0RealMounts(t *testing.T) {
 		if err := EnterPrivateNamespace(); err != nil {
 			t.Fatal(err)
 		}
-		if err := ApplyLayer0(set.Layer0Plan(root, "1m", true)); err != nil {
+		if err := ApplyLayer0(root, set.Layer0Plan(root, "1m", true)); err != nil {
 			t.Fatal(err)
 		}
 		// Masked file reads empty.
@@ -168,7 +168,7 @@ func TestLayer0RealMounts(t *testing.T) {
 		".env":            "SECRET=1",
 		"secrets/api.txt": "k",
 	}, nil)
-	cmd := exec.Command(os.Args[0], "-test.run", "TestLayer0RealMounts", "-test.v")
+	cmd := exec.Command(os.Args[0], "-test.run", "^TestLayer0RealMounts$", "-test.v")
 	cmd.Env = append(os.Environ(), "AGENTBOX_L0_CHILD=1", "AGENTBOX_L0_ROOT="+root)
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "PASS") {
@@ -180,6 +180,75 @@ func TestLayer0RealMounts(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(filepath.Join(root, ".env")); string(data) != "SECRET=1" {
 		t.Error("host content must be untouched")
+	}
+}
+
+// TestLayer0RealMountsSymlinks is the regression guard for masks landing on
+// the host: mount(2) follows a symlink in its target, so a masked link
+// pointing out of the tree once bound /dev/null over the real file it named,
+// in the host namespace, where the host then read it empty. The link itself
+// must be covered, its destination never touched, and a target reached
+// through a symlinked parent refused outright.
+func TestLayer0RealMountsSymlinks(t *testing.T) {
+	if !CanApplyMounts() {
+		t.Skip("requires root/CAP_SYS_ADMIN for real mount assertions")
+	}
+	if os.Getenv("AGENTBOX_L0_CHILD") == "1" {
+		root := os.Getenv("AGENTBOX_L0_ROOT")
+		outside := os.Getenv("AGENTBOX_L0_OUTSIDE")
+		m := matcherOf(t, ".env\nlocal.env\n")
+		set, err := Compute(root, m, "view", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := EnterPrivateNamespace(); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyLayer0(root, set.Layer0Plan(root, "1m", true)); err != nil {
+			t.Fatal(err)
+		}
+		// The link is covered: it reads empty and is no longer a link.
+		if data, err := os.ReadFile(filepath.Join(root, ".env")); err != nil || len(data) != 0 {
+			t.Errorf("masked symlink: data=%q err=%v (want empty read)", data, err)
+		}
+		if fi, err := os.Lstat(filepath.Join(root, ".env")); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+			t.Errorf("masked symlink still resolves as a link: %v %v", fi, err)
+		}
+		// Neither destination was masked, even in this namespace.
+		if data, _ := os.ReadFile(filepath.Join(outside, "real.env")); string(data) != "SECRET=1" {
+			t.Errorf("out-of-tree link destination was masked: %q", data)
+		}
+		if data, _ := os.ReadFile(filepath.Join(root, "config.env")); string(data) != "IN_TREE=1" {
+			t.Errorf("in-tree link destination was masked: %q", data)
+		}
+		// Refusal: a target reached through a symlinked parent never mounts.
+		via := filepath.Join(root, "escape", "real.env")
+		err = ApplyLayer0(root, []MountOp{{Target: via, Mechanism: MechDevNull}})
+		if err == nil {
+			t.Error("mask through a symlinked parent must be refused")
+		}
+		if data, _ := os.ReadFile(filepath.Join(outside, "real.env")); string(data) != "SECRET=1" {
+			t.Errorf("refused mask still reached the link destination: %q", data)
+		}
+		return
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "real.env"), []byte("SECRET=1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := buildTree(t, map[string]string{"config.env": "IN_TREE=1"}, map[string]string{
+		".env":      filepath.Join(outside, "real.env"),
+		"local.env": "config.env",
+		"escape":    outside,
+	})
+	cmd := exec.Command(os.Args[0], "-test.run", "^TestLayer0RealMountsSymlinks$", "-test.v")
+	cmd.Env = append(os.Environ(), "AGENTBOX_L0_CHILD=1", "AGENTBOX_L0_ROOT="+root, "AGENTBOX_L0_OUTSIDE="+outside)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "PASS") {
+		t.Fatalf("child failed: %v\n%s", err, out)
+	}
+	if data, _ := os.ReadFile(filepath.Join(outside, "real.env")); string(data) != "SECRET=1" {
+		t.Errorf("host file behind a masked symlink reads %q after masking", data)
 	}
 }
 
